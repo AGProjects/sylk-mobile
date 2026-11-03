@@ -5,11 +5,12 @@ import autoBind from 'auto-bind';
 import {
     Modal,
     View,
-    TouchableWithoutFeedback,
     ScrollView,
     KeyboardAvoidingView,
     Platform,
     Dimensions,
+    Pressable,
+    StyleSheet,
 } from 'react-native';
 import { Text, Button, Surface, IconButton, Divider } from 'react-native-paper';
 
@@ -210,14 +211,13 @@ class ActiveLocationSharesModal extends Component {
                 onRequestClose={this.onCancel}
                 supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
             >
-                <TouchableWithoutFeedback onPress={this.onCancel}>
-                    <View style={containerStyles.overlay}>
+                <View style={containerStyles.overlay}>
+                    {/* Backdrop behind the card instead of TouchableWithoutFeedback wrappers: those grab the responder at touch start and the ScrollView loses pans on Android (see PreferencesModal). */}
+                    <Pressable style={StyleSheet.absoluteFillObject} onPress={this.onCancel} accessibilityLabel="Close" />
                         <KeyboardAvoidingView
                             behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
                             keyboardVerticalOffset={Platform.OS === 'ios' ? 60 : 20}
                         >
-                            {/* Block dismiss when the tap is inside the card. */}
-                            <TouchableWithoutFeedback onPress={() => {}}>
                                 <ThemedModalSurface style={[containerStyles.modalSurface, _surfaceExtra]}>
                                     <Text style={containerStyles.title}>
                                         Location sessions
@@ -340,10 +340,8 @@ class ActiveLocationSharesModal extends Component {
                                         ) : null}
                                     </View>
                                 </ThemedModalSurface>
-                            </TouchableWithoutFeedback>
                         </KeyboardAvoidingView>
-                    </View>
-                </TouchableWithoutFeedback>
+                </View>
             </Modal>
         );
     }

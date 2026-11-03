@@ -883,13 +883,18 @@ class ContactsListBox extends Component {
     async showDeletedContactOptions(contact) {
         if (!contact) return;
         const name = (contact.name && contact.name.trim()) || contact.uri;
-        let hasMsgs = false;
-        if (typeof this.props.contactHasStoredMessages === 'function') {
-            try { hasMsgs = await this.props.contactHasStoredMessages(contact.uri); } catch (e) {}
+        // How many messages "Send to graveyard" erases (hidden ones included:
+        // a contact in the Deleted folder has its messages hidden).
+        let count = null;
+        if (typeof this.props.deletedContactsMessageCount === 'function') {
+            try { count = await this.props.deletedContactsMessageCount([contact.uri]); } catch (e) {}
+        } else if (typeof this.props.contactHasStoredMessages === 'function') {
+            try { count = (await this.props.contactHasStoredMessages(contact.uri)) ? -1 : 0; } catch (e) {}
         }
-        const body = hasMsgs
-            ? name + '\n\nProceeding permanently deletes this contact and ALL its messages, and removes it from the server.'
-            : name;
+        const body = name + '\n\nSend to graveyard permanently deletes this contact and removes it from the server'
+            + (count === null || count === 0 ? '.'
+               : count < 0 ? ', with ALL its messages.'
+               : ', with its ' + count + ' message' + (count === 1 ? '' : 's') + '.');
         // Custom dialog (vertically stacked buttons) instead of a native
         // three-button Alert.alert — the latter overflows the right
         // margin in portrait.
@@ -899,6 +904,7 @@ class ContactsListBox extends Component {
                 message: body,
                 actions: [
                     { label: 'Restore', onPress: () => { this.closeConfirmDialog(); if (this.props.reviveContact) this.props.reviveContact(contact); } },
+                    ...(this.props.editDeletedContact ? [{ label: 'Edit', onPress: () => { this.closeConfirmDialog(); this.props.editDeletedContact(contact); } }] : []),
                     { label: 'Block', onPress: () => { this.closeConfirmDialog(); if (this.props.blockDeletedContact) this.props.blockDeletedContact(contact); } },
                     { label: 'Send to graveyard', destructive: true, onPress: () => { this.closeConfirmDialog(); if (this.props.hardDeleteContacts) this.props.hardDeleteContacts([contact.uri]); } },
                     { label: 'Cancel', cancel: true, onPress: () => this.closeConfirmDialog() },
@@ -1739,7 +1745,7 @@ class ContactsListBox extends Component {
                 }
             }
 
-            if (utils.isConferenceUri(item.uri) && this.state.filter == 'calls') {
+            if (utils.isConferenceUri(item.uri) && (this.state.filter == 'calls' || this.state.filter == 'messages' || this.state.filter == 'chat')) {
                 return;
             }
 

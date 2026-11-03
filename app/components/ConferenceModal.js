@@ -35,6 +35,16 @@ const random6DigitRoom = () => {
 // to collide on and not worth defending — anything ≥ 4 is accepted.
 const PSTN_ROOM_MIN_DIGITS = 4;
 const PSTN_ROOM_MAX_DIGITS = 16;
+// A named room: any valid SIP username (RFC 3261 user part: unreserved
+// and user-unreserved characters), lower case since the URI is lower-cased
+// on join. '(' and ')' are left out because joinConference strips them,
+// '@' and white space because they are not part of a username, and ';',
+// '?' and '/' because other software in the path may misparse them. No
+// room, named or numeric, may start with 0.
+const NAMED_ROOM_MAX_LENGTH = 64;
+const NAMED_ROOM_CHARS = "a-z0-9\\-_.!~*'&=+$,";
+const NAMED_ROOM_PATTERN = new RegExp('^(?!0)[' + NAMED_ROOM_CHARS + ']{1,' + NAMED_ROOM_MAX_LENGTH + '}$');
+const NAMED_ROOM_STRIP = new RegExp('[^' + NAMED_ROOM_CHARS + ']', 'g');
 
 import containerStyles from '../assets/styles/ContainerStyles';
 import styles from '../assets/styles/ContentStyles';
@@ -200,8 +210,10 @@ const ConferenceModal = ({
       // in the field is already a usable numeric room (≥4 digits,
       // digits-only). Lets a user paste a number, tick the box,
       // and keep what they typed.
-      const allDigits = /^[0-9]+$/.test(targetUri);
-      if (!allDigits || targetUri.length < PSTN_ROOM_MIN_DIGITS) {
+      // A named room is allowed now (only numeric rooms can be dialled
+      // in to), so keep whatever room the field already holds and only
+      // fill an empty one.
+      if (!targetUri) {
         setTargetUri(random6DigitRoom());
       }
     } else {
@@ -314,10 +326,16 @@ const ConferenceModal = ({
     /^[1-9][0-9]*$/.test(targetUri)
     && targetUri.length >= PSTN_ROOM_MIN_DIGITS
     && targetUri.length <= PSTN_ROOM_MAX_DIGITS;
+  // A room may also have a name instead of a number. A name cannot be
+  // reached from a telephone (only numeric rooms are dial-in codes), so
+  // the digit rules above apply to numeric rooms only.
+  const isNumericRoom = /^[0-9]+$/.test(targetUri);
+  const namedRoomValid = !isNumericRoom && NAMED_ROOM_PATTERN.test(targetUri);
+  const roomValid = isNumericRoom ? pstnRoomValid : namedRoomValid;
 
   const joinConference = (withVideo) => {
     if (!targetUri) return;
-    if (!pstnRoomValid) return;
+    if (!roomValid) return;
 
     const uri = `${targetUri.replace(/[\s@()]/g, '')}@${defaultConferenceDomain}`.toLowerCase();
     const fullParticipants = participants.map((p) =>
@@ -333,7 +351,8 @@ const ConferenceModal = ({
       // code; downstream consumers (startConference, Conference.start)
       // can read pstn===true and use the local-part of the conference
       // URI as the code that will be configured on the SIP bridge.
-      pstn: !!pstnEnabled,
+      // Only a numeric room is a dial-in code.
+      pstn: !!pstnEnabled && isNumericRoom,
     };
 
     handleConferenceCall(uri, options);
@@ -421,14 +440,14 @@ const ConferenceModal = ({
                       // joinConference still forwards options.pstn)
                       // but the field itself is no longer toggle-
                       // dependent — every room is a numeric room.
-                      label={`Enter dial-in room number (${PSTN_ROOM_MIN_DIGITS}–${PSTN_ROOM_MAX_DIGITS} digits)`}
+                      label="Room name or dial-in number"
                       // Hide the placeholder while the field is
                       // focused so a tapped-in, cleared field reads as
                       // truly empty rather than showing the "123456"
                       // hint.
                       placeholder={roomFocused ? '' : '123456'}
-                      keyboardType="number-pad"
-                      maxLength={PSTN_ROOM_MAX_DIGITS}
+                      keyboardType="default"
+                      maxLength={NAMED_ROOM_MAX_LENGTH}
                       value={targetUri}
                       // While the field still holds the auto-
                       // generated suggestion, render the digits in
@@ -470,9 +489,16 @@ const ConferenceModal = ({
                         // when transcribing). The replace handles
                         // both the typed-a-zero-first case and the
                         // pasted-"021345" case in the same pass.
-                        const digits = text.replace(/[^0-9]/g, '');
-                        const noLeadingZero = digits.replace(/^0+/, '');
-                        setTargetUri(noLeadingZero);
+                        // A named room keeps letters too: lower case,
+                        // only the characters a room name may hold.
+                        // Digits-only input stays a dial-in number with
+                        // the rules above.
+                        const cleaned = text.toLowerCase().replace(NAMED_ROOM_STRIP, '').replace(/^0+/, '');
+                        if (/^[0-9]*$/.test(cleaned)) {
+                            setTargetUri(cleaned.replace(/^0+/, '').slice(0, PSTN_ROOM_MAX_DIGITS));
+                        } else {
+                            setTargetUri(cleaned);
+                        }
                       }}
                       // Trailing × clears the field so the user can
                       // overwrite the random pre-fill with their own
@@ -494,9 +520,11 @@ const ConferenceModal = ({
                         />
                       ) : null}
                     />
-                    {targetUri.length > 0 && !pstnRoomValid ? (
+                    {targetUri.length > 0 && !roomValid ? (
                       <Text style={[styles.body, { color: 'orange', marginTop: 2 }]}>
-                        Room must be {PSTN_ROOM_MIN_DIGITS}–{PSTN_ROOM_MAX_DIGITS} digits and not start with 0
+                        {isNumericRoom
+                          ? `A dial-in number must be ${PSTN_ROOM_MIN_DIGITS}–${PSTN_ROOM_MAX_DIGITS} digits and not start with 0`
+                          : 'Not a valid room name (it must not start with 0)'}
                       </Text>
                     ) : null}
                     {/* Sylk Domain input was an experiment — hidden for now.
@@ -597,7 +625,7 @@ const ConferenceModal = ({
                 <View style={styles.buttonRow}>
                   <Button
                     mode="contained"
-                    disabled={!targetUri || !pstnRoomValid}
+                    disabled={!targetUri || !roomValid}
                     style={styles.button}
                     icon="speaker"
                     onPress={() => joinConference(false)}
@@ -606,7 +634,7 @@ const ConferenceModal = ({
                   </Button>
                   <Button
                     mode="contained"
-                    disabled={!targetUri || !pstnRoomValid}
+                    disabled={!targetUri || !roomValid}
                     style={styles.button}
                     icon="video"
                     onPress={() => joinConference(true)}

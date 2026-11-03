@@ -5,205 +5,88 @@
 // panel with title "Enable your camera?" + Cancel / Enable camera
 // buttons + a camera-flip control over the preview.
 //
-// Owned by ConferenceBox. The conference's local stream already carries
-// a video track (negotiated at call start even if the user chose
-// Audio); ConferenceBox enables that track before mounting this
-// component so RTCView paints frames. On Cancel, ConferenceBox
-// disables the track again.
+// Owned by ConferenceBox. No preview tile (see below); the conference's
+// video track stays muted while this panel is up and Enable flips it on.
 
 import React from 'react';
 import PropTypes from 'prop-types';
-import { View, StyleSheet, Dimensions } from 'react-native';
-import { Button, IconButton, Portal, Text as PaperText } from 'react-native-paper';
-// RNCamera (react-native-camera) is used for the preview tile instead
-// of webrtc's RTCView. Same pattern as VideoBox's camera-enable modal
-// (see its renderCameraEnableModal): RTCView paints black on both
-// iOS and Android while the webrtc sender is gated (track.enabled =
-// false / replaceTrack(null)), because the underlying capture
-// session pauses. RNCamera opens an INDEPENDENT native camera handle
-// for the preview that has nothing to do with the conference call,
-// so frames render even though no video is going over the wire to
-// other participants. The handle is released the moment the modal
-// unmounts (visible=false), freeing the camera before sylkrtc
-// re-engages its own capture on Accept.
-import CameraPreview from './CameraPreview';
+import { View, StyleSheet } from 'react-native';
+import { Button, Portal, Text as PaperText } from 'react-native-paper';
+// No camera preview. A preview needs either a second camera client
+// (RNCamera — on Android it disconnects the webrtc Camera2 session, so
+// after Enable the capturer was dead) or the call's own track enabled
+// while gated at the sender (replaceTrack(null) — before the encoder
+// exists that leaves 0 outbound frames after Enable). The track stays
+// muted (track.enabled=false) while this panel is up; Enable flips it.
 
 
 class StartCameraPreviewModal extends React.Component {
-    state = {
-        // Local camera-facing state for the RNCamera preview. Decoupled
-        // from the conference's own cameraFacing — flipping the preview
-        // doesn't touch the webrtc track. Defaults to front; flips on
-        // each camera-flip tap.
-        cameraFacing: 'front',
-    };
-
-    flipCamera = () => {
-        // RNCamera owns the capture; flipping is a re-render with the
-        // swapped `type` prop. No webrtc track._switchCamera here —
-        // that would touch the conference's own (gated) camera handle.
-        this.setState((s) => ({ cameraFacing: s.cameraFacing === 'front' ? 'back' : 'front' }));
-        if (typeof this.props.onFlipCamera === 'function') {
-            try { this.props.onFlipCamera(); } catch (e) { /* best effort */ }
-        }
-    };
-
     render() {
-        const { visible, onStart, onCancel, insets } = this.props;
-        // Safe-area insets for the bottom (Android nav bar / iOS home
-        // indicator) and the top (status bar / notch).
-        const _topInset = (insets && insets.top) ? insets.top : 24;
-        const _bottomInset = (insets && insets.bottom) ? insets.bottom : 24;
-        const _leftInset = (insets && insets.left) ? insets.left : 0;
-        const _rightInset = (insets && insets.right) ? insets.right : 0;
-        const _previewBottomReserve = 200 + _bottomInset + 16;
-
-        // Landscape detection. In landscape we restructure into a 2-
-        // column layout (preview 70% on the left, action panel 30%
-        // on the right) per user request. Portrait keeps the
-        // stacked layout below.
-        const _winDims = Dimensions.get('window');
-        const _isLandscape = _winDims.width > _winDims.height;
-
-        // Wrap in Portal so the modal escapes ConferenceBox's view
-        // tree and renders at the React tree root, on top of every
-        // other surface. The previous implementation used a raw
-        // absolute-positioned View, which on Android was being
-        // clipped by an ancestor (overflow:hidden on the conference
-        // grid container) and never appeared visibly — the user's
-        // log showed cameraStartPreviewVisible=true but no
-        // perceived modal. Portal is the same mechanism the working
-        // UpgradeVideoModal uses (see its Portal+Modal pattern).
+        const { visible, onStart, onCancel, insets, fromStart, bottomOffset } = this.props;
+        // Centred panel over the live conference view (normally the
+        // audio view), same look as the 1:1 incoming-call panel in
+        // Call.js. Transparent wrapper with pointerEvents box-none so the
+        // conference UI underneath stays usable.
+        //
+        // Wrapped in a Portal so it escapes ConferenceBox's view tree:
+        // a raw absolute View was clipped on Android by an ancestor with
+        // overflow:hidden (the conference grid container).
         if (!visible) {
             return null;
         }
+        const _bottomInset = (insets && insets.bottom) ? insets.bottom : 0;
+        // bottomOffset: parent wants the panel just above its bottom
+        // action bar (audio view). Otherwise centre it.
+        const _anchored = typeof bottomOffset === 'number';
+        const _cancelLabel = fromStart ? 'Audio only' : 'View only';
+        const _body = fromStart
+            ? 'Your camera will be visible to everyone in the conference. Start video now, or stay audio-only and turn it on later.'
+            : 'Your camera will be visible to everyone in the conference. Start video to share, or View only to watch without your camera.';
         return (
             <Portal>
             <View
                 pointerEvents="box-none"
                 style={{
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    backgroundColor: 'black',
+                    ...StyleSheet.absoluteFillObject,
+                    justifyContent: _anchored ? 'flex-end' : 'center',
+                    alignItems: 'center',
+                    paddingHorizontal: 12,
+                    paddingBottom: _anchored ? bottomOffset : _bottomInset,
                     zIndex: 9999,
                     elevation: 9999,
                 }}
             >
-                    <>
-                        {/* Dim layer so the preview frame stands out
-                            from the surrounding black. Same approach
-                            as Call.js's upgrade prompt. */}
-                        <View
-                            style={{
-                                ...StyleSheet.absoluteFillObject,
-                                backgroundColor: 'rgba(0,0,0,0.85)',
-                                zIndex: 1,
-                            }}
-                            pointerEvents="none"
-                        />
-
-                        {/* Preview tile. Portrait: anchored top-stacked
-                            above the action panel. Landscape: 70% of
-                            the width on the LEFT, full height between
-                            the safe-area insets. */}
-                        <View
-                            style={_isLandscape ? {
-                                position: 'absolute',
-                                top: _topInset + 12,
-                                bottom: _bottomInset + 12,
-                                left: _leftInset + 12,
-                                width: (_winDims.width - _leftInset - _rightInset - 24) * 0.7 - 8,
-                                backgroundColor: 'black',
-                                borderRadius: 12,
-                                overflow: 'hidden',
-                                zIndex: 2,
-                            } : {
-                                position: 'absolute',
-                                top: _topInset + 12,
-                                left: 24,
-                                right: 24,
-                                bottom: _previewBottomReserve,
-                                backgroundColor: 'black',
-                                borderRadius: 12,
-                                overflow: 'hidden',
-                                zIndex: 2,
-                            }}
+                <View
+                    style={{
+                        width: '100%',
+                        maxWidth: 480,
+                        backgroundColor: 'white',
+                        borderRadius: 12,
+                        paddingTop: 14,
+                        paddingBottom: 6,
+                        paddingHorizontal: 16,
+                        elevation: 8,
+                    }}
+                    pointerEvents="auto"
+                >
+                    <PaperText style={{ fontSize: 18, fontWeight: 'bold', marginBottom: 8 }}>
+                        Enable your camera?
+                    </PaperText>
+                    <PaperText style={{ marginBottom: 12 }}>
+                        {_body}
+                    </PaperText>
+                    <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+                        <Button onPress={onCancel}>{_cancelLabel}</Button>
+                        <Button
+                            mode="contained"
+                            onPress={onStart}
+                            icon="video"
+                            style={{ marginLeft: 8 }}
                         >
-                            <CameraPreview
-                                style={{ flex: 1 }}
-                                facing={this.state.cameraFacing === 'back' ? 'back' : 'front'}
-                            />
-                            <View style={{ position: 'absolute', top: 12, right: 12 }}>
-                                <IconButton
-                                    icon="camera-flip"
-                                    size={28}
-                                    onPress={this.flipCamera}
-                                    style={{ backgroundColor: 'rgba(255,255,255,0.85)' }}
-                                />
-                            </View>
-                        </View>
-
-                        {/* Action panel. Portrait: pinned to the
-                            bottom edge. Landscape: 30% of the width
-                            on the RIGHT, vertically centred. */}
-                        <View
-                            style={_isLandscape ? {
-                                position: 'absolute',
-                                top: _topInset + 12,
-                                bottom: _bottomInset + 12,
-                                right: _rightInset + 12,
-                                width: (_winDims.width - _leftInset - _rightInset - 24) * 0.3 - 8,
-                                backgroundColor: 'white',
-                                borderRadius: 12,
-                                paddingTop: 14,
-                                paddingBottom: 14,
-                                paddingHorizontal: 16,
-                                elevation: 8,
-                                zIndex: 3,
-                                justifyContent: 'center',
-                            } : {
-                                position: 'absolute',
-                                bottom: _bottomInset + 12,
-                                left: 12,
-                                right: 12,
-                                backgroundColor: 'white',
-                                borderRadius: 12,
-                                paddingTop: 14,
-                                paddingBottom: 6,
-                                paddingHorizontal: 16,
-                                elevation: 8,
-                                zIndex: 3,
-                            }}
-                            pointerEvents="auto"
-                        >
-                            <PaperText style={{ fontSize: 18, fontWeight: 'bold', marginBottom: 8 }}>
-                                Enable your camera?
-                            </PaperText>
-                            <PaperText style={{ marginBottom: 12 }}>
-                                Your camera will be visible to everyone in the
-                                conference. Tap Enable camera to share, or
-                                Cancel to keep the conference audio-only.
-                            </PaperText>
-                            <View style={{
-                                flexDirection: _isLandscape ? 'column' : 'row',
-                                justifyContent: _isLandscape ? 'flex-start' : 'flex-end',
-                                alignItems: _isLandscape ? 'stretch' : 'center',
-                            }}>
-                                <Button onPress={onCancel} style={_isLandscape ? {marginBottom: 8} : null}>View only</Button>
-                                <Button
-                                    mode="contained"
-                                    onPress={onStart}
-                                    icon="video"
-                                    style={_isLandscape ? null : { marginLeft: 8 }}
-                                >
-                                    Enable camera
-                                </Button>
-                            </View>
-                        </View>
-                    </>
+                            Start video
+                        </Button>
+                    </View>
+                </View>
             </View>
             </Portal>
         );
@@ -212,17 +95,18 @@ class StartCameraPreviewModal extends React.Component {
 
 StartCameraPreviewModal.propTypes = {
     visible:      PropTypes.bool.isRequired,
-    // The active call's local stream. Parent must have enabled the
-    // video track before flipping visible=true so RTCView paints.
+    // Unused since the preview tile was removed; kept so callers don't
+    // break.
     localStream:  PropTypes.object,
-    // Mirror toggle for the local preview (front camera mirrors,
-    // rear doesn't). Defaults to true if omitted.
-    mirror:       PropTypes.bool,
+    // Prompt shown at conference start after accepting a video invite:
+    // cancel keeps the audio view ("Audio only") instead of switching to
+    // video view with the camera off ("View only").
+    fromStart:    PropTypes.bool,
+    // Distance from the screen bottom to place the panel's bottom edge
+    // (just above the parent's action bar). Omitted → centred.
+    bottomOffset: PropTypes.number,
     onStart:      PropTypes.func.isRequired,
     onCancel:     PropTypes.func.isRequired,
-    // Optional notifier called after a successful camera flip, so
-    // the parent can update its mirror prop if it tracks facing.
-    onFlipCamera: PropTypes.func,
 };
 
 export default StartCameraPreviewModal;

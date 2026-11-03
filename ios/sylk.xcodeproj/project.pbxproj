@@ -1184,7 +1184,7 @@
 				CODE_SIGN_ENTITLEMENTS = sylk/sylk.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 495;
+				CURRENT_PROJECT_VERSION = 505;
 				DEAD_CODE_STRIPPING = YES;
 				DEFINES_MODULE = YES;
 				DEVELOPMENT_TEAM = 4DFEFUDLKZ;
@@ -1200,7 +1200,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 8.4.7;
+				MARKETING_VERSION = 8.7.0;
 				ONLY_ACTIVE_ARCH = YES;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
@@ -1227,7 +1227,7 @@
 				CODE_SIGN_ENTITLEMENTS = sylk/sylk.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 495;
+				CURRENT_PROJECT_VERSION = 505;
 				DEFINES_MODULE = YES;
 				DEVELOPMENT_TEAM = 4DFEFUDLKZ;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -1242,7 +1242,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 8.4.7;
+				MARKETING_VERSION = 8.7.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-ObjC",

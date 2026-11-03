@@ -1,7 +1,7 @@
 import React from 'react';
 import { getModalColors } from '../paperTheme';
 import ThemedModalSurface from './ThemedModalSurface';
-import { Linking, Platform, Modal, View, TouchableWithoutFeedback, KeyboardAvoidingView, ScrollView, Clipboard, Dimensions } from 'react-native';
+import { Linking, Platform, Modal, View, KeyboardAvoidingView, ScrollView, Clipboard, Dimensions, Pressable } from 'react-native';
 import PropTypes from 'prop-types';
 import { Text, Surface, Button } from 'react-native-paper';
 
@@ -227,16 +227,13 @@ const PaymentInfoModal = (props) => {
          whichever orientation the user is in. */
       supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
     >
-      <TouchableWithoutFeedback onPress={props.close}>
-        <View style={containerStyles.overlay}>
+      <View style={containerStyles.overlay}>
+        {/* Backdrop behind the card instead of TouchableWithoutFeedback wrappers: those grab the responder at touch start and the ScrollView loses pans on Android (see PreferencesModal). */}
+        <Pressable style={StyleSheet.absoluteFillObject} onPress={props.close} accessibilityLabel="Close" />
           <KeyboardAvoidingView
             behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
             keyboardVerticalOffset={Platform.OS === 'ios' ? 60 : 20}
           >
-            {/* Block dismiss when taps land inside the card so the
-                user can long-press to copy individual fields without
-                losing the modal. */}
-            <TouchableWithoutFeedback onPress={() => {}}>
               <ThemedModalSurface style={[containerStyles.modalSurface, _surfaceExtra]}>
                 <ScrollView
                   style={{ maxHeight: _scrollMaxHeight }}
@@ -345,10 +342,8 @@ const PaymentInfoModal = (props) => {
                   </View>
                 </ScrollView>
               </ThemedModalSurface>
-            </TouchableWithoutFeedback>
           </KeyboardAvoidingView>
-        </View>
-      </TouchableWithoutFeedback>
+      </View>
     </Modal>
   );
 };

@@ -626,8 +626,15 @@ class LocalMedia extends Component {
     render() {
         let displayName = this.props.remoteDisplayName;
         if (utils.isConferenceUri(this.props.remoteUri)) {
+			// The room's contact name when it has one (same as the
+			// ConferenceHeader once connected), else "Room <username>".
 			const room = this.props.remoteUri.split('@')[0];
-			displayName = 'Room ' + room;
+			if (!displayName || displayName === this.props.remoteUri
+			        || displayName.split('@')[0] === room) {
+			    displayName = 'Room ' + room;
+			} else if (displayName.indexOf('@') > -1) {
+			    displayName = displayName.split('@')[0];
+			}
         }
 
         let {height, width} = Dimensions.get('window');

@@ -97,7 +97,7 @@ Sylk Suite consists of:
 ### Building dependencies
 
 * NVM from https://heynode.com/tutorial/install-nodejs-locally-nvm/ 
-* Using nvm install Node.js version 21
+* Using nvm install Node.js version 22 (21 is rejected by some dependencies)
 * Yarn (for package management)
   curl -o- -L https://yarnpkg.com/install.sh | bash 
 * XCode 16
@@ -121,6 +121,113 @@ Sylk Suite consists of:
 
   - sudo gem install concurrent-ruby -v 1.3.4
   - sudo gem install cocoapods
+
+
+### Linux (Ubuntu) setup for Android
+
+Android Studio is not required; the command line tools are enough.
+
+JDK 17 (required by AGP 8.9) and adb:
+
+```bash
+sudo apt install openjdk-17-jdk unzip git adb
+```
+
+Node.js 22 via nvm (nvm is not an apt package; Node 21 is rejected by
+@react-native-vector-icons):
+
+```bash
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+source ~/.bashrc
+nvm install 22 && nvm alias default 22
+corepack enable        # provides yarn 1.x for yarn.lock
+```
+
+Android SDK command line tools: download commandlinetools-linux-*.zip from
+https://developer.android.com/studio#command-tools. The tools must live in
+cmdline-tools/latest/, otherwise sdkmanager fails with "Could not determine
+SDK root":
+
+```bash
+mkdir -p ~/Android/Sdk/cmdline-tools && cd ~/Android/Sdk/cmdline-tools
+unzip ~/Downloads/commandlinetools-linux-*.zip
+mv cmdline-tools latest
+```
+
+Add to ~/.bashrc:
+
+```bash
+export ANDROID_HOME=$HOME/Android/Sdk
+export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
+```
+
+Install the SDK components matching android/build.gradle:
+
+```bash
+yes | sdkmanager --licenses
+sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" \
+           "ndk;29.0.14206865" "cmake;3.22.1"
+```
+
+yarn.lock fetches some dependencies from GitHub over SSH. Without a GitHub
+SSH key on the machine this fails with "Host key verification failed", so
+rewrite those URLs to HTTPS:
+
+```bash
+git config --global url."https://github.com/".insteadOf ssh://git@github.com/
+git config --global --add url."https://github.com/".insteadOf git@github.com:
+```
+
+Then install the JS dependencies (postinstall applies patches/ through
+patch-package):
+
+```bash
+cd sylk-mobile
+yarn install
+```
+
+darcs does not keep the executable bit, so make gradlew executable:
+
+```bash
+chmod +x android/gradlew
+```
+
+#### Emulator
+
+The emulator ships its own QEMU, so no qemu package is needed, only access
+to /dev/kvm (if it is missing, enable VT-x in the BIOS):
+
+```bash
+ls -l /dev/kvm
+sudo usermod -aG kvm $USER     # then log out and back in
+```
+
+Install the emulator and an x86_64 system image (Google APIs, needed for
+FCM push), then create a virtual device:
+
+```bash
+sdkmanager "emulator" "system-images;android-36;google_apis;x86_64"
+avdmanager create avd -n pixel36 -k "system-images;android-36;google_apis;x86_64" -d pixel_7
+```
+
+Add to ~/.bashrc:
+
+```bash
+export PATH=$ANDROID_HOME/emulator:$PATH
+```
+
+Start the emulator and run the app (--active-arch-only builds only the
+emulator's ABI instead of all four):
+
+```bash
+emulator -avd pixel36 &
+yarn react-native run-android --active-arch-only
+```
+
+`emulator -accel-check` confirms KVM is in use. Add
+`-camera-back webcam0 -camera-front webcam0` to use the laptop camera, or
+`-gpu swiftshader_indirect` if the screen stays black. Audio for WebRTC
+calls is unreliable in the emulator; test calls on a real device.
 
 
 ### Install

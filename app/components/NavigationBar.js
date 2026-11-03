@@ -145,6 +145,7 @@ class NavigationBar extends Component {
             showPreferencesModal: false,
             showExportDataModal: false,
             showRefetchMessagesModal: false,
+            showFreeUpSpaceModal: false,
             // Live measurement of the Appbar.Header height (set by
             // its onLayout below). Plumbed down to ReadyBox →
             // ContactsListBox → KeyboardAvoidingView's
@@ -721,6 +722,14 @@ class NavigationBar extends Component {
 		    Keyboard.dismiss();
 		}
 
+		// Edit asked for a contact in the Deleted folder (not the open one).
+		const _er = this.props.editContactRequest;
+		if (_er && _er !== prevProps.editContactRequest && _er.contact) {
+		    this.setState({showEditContactModal: true, showPublicKey: false, editTarget: _er.contact});
+		} else if (prevState.showEditContactModal && !this.state.showEditContactModal && this.state.editTarget) {
+		    this.setState({editTarget: null});     // closed by any path: the next open edits the open contact
+		}
+
 		// (Removed) fold-transition reset of appBarMeasuredHeight.
 		// In combination with the Appbar.Header remount key it was
 		// supposed to force a fresh onLayout after fold/unfold, but
@@ -875,6 +884,7 @@ class NavigationBar extends Component {
 	}
 
     handleMenu(event) {
+        console.log('[menu] handleMenu', event);
         switch (event) {
             case 'about':
                 this.toggleAboutModal();
@@ -1183,6 +1193,10 @@ class NavigationBar extends Component {
             case 'exportData':
                 this.setState({ showExportDataModal: true });
                 break;
+            case 'freeUpSpace':
+                // Storage → Free up space: files removed, messages kept (FreeUpSpaceModal)
+                this.setState({ storageMenuVisible: false, showFreeUpSpaceModal: true });
+                break;
             case 'openRefetchMessages':
                 // Close the storage submenu and open the day-picker modal.
                 // The actual refetch fires from the modal's Apply button via
@@ -1246,7 +1260,7 @@ class NavigationBar extends Component {
                 if (this.props.selectedContact && utils.isConferenceUri(this.props.selectedContact.uri, this.props.defaultConferenceDomain)) {
                     this.setState({showEditConferenceModal: true});
                 } else {
-                    this.setState({showEditContactModal: true});
+                    this.setState({showEditContactModal: true, editTarget: null});
                 }
                 break;
             case 'doNotDisturb':
@@ -1318,7 +1332,7 @@ class NavigationBar extends Component {
 				this.props.showRestoreKeyModalFunc(true);
                 break;
             case 'showPublicKey':
-                this.setState({showEditContactModal: !this.state.showEditContactModal, showPublicKey: true});
+                this.setState({showEditContactModal: !this.state.showEditContactModal, showPublicKey: true, editTarget: null});
                 break;
             case 'checkUpdate':
                 if (Platform.OS === 'android') {
@@ -1661,12 +1675,14 @@ class NavigationBar extends Component {
 
     showEditContactModal() {
         this.setState({showEditContactModal: true,
-                       showPublicKey: false});
+                       showPublicKey: false,
+                       editTarget: null});
     }
 
     hideEditContactModal() {
         this.setState({showEditContactModal: false,
-                       showPublicKey: false
+                       showPublicKey: false,
+                       editTarget: null
                        });
     }
 
@@ -3333,6 +3349,14 @@ class NavigationBar extends Component {
 						}
                     >
 
+                       {/* Free up space — the files of file transfers on this
+                           device by contact, type and age; removes the files
+                           (messages kept) here and, optionally, on the other
+                           devices of the account (application/sylk-files-purge). */}
+                       {!this.props.inCall && this.props.freeUpSpace ? <Menu.Item theme={getMenuTheme().menuTheme} onPress={() => this.handleMenu('freeUpSpace')} icon="broom" title="Free up space..."/> : null}
+
+                       {!this.props.inCall && this.props.freeUpSpace ? <Divider /> : null}
+
                        {/* Export data — starts the on-device LAN HTTPS
                            server so a browser on the same Wi-Fi can pull
                            this phone's messages / contacts / files (for
@@ -3567,6 +3591,8 @@ NavigationBar.propTypes = {
     toggleCallMeMaybeModal : PropTypes.func,
     showConferenceModalFunc : PropTypes.func,
     refetchMessages: PropTypes.func,
+    loadFreeSpaceInventory: PropTypes.func,
+    freeUpSpace: PropTypes.func,
     showExportPrivateKeyModal: PropTypes.bool,
     showExportPrivateKeyModalFunc: PropTypes.func,
     hideExportPrivateKeyModalFunc: PropTypes.func,
@@ -3601,6 +3627,8 @@ NavigationBar.propTypes = {
     inviteContacts: PropTypes.bool,
     isLandscape: PropTypes.bool,
     publicUrl: PropTypes.string,
+    temporaryCallLinks: PropTypes.bool,
+    callLinks: PropTypes.func,
     serverSettingsUrl: PropTypes.string,
 	deleteAccountUrl: PropTypes.string,
 	deleteAccount: PropTypes.func,

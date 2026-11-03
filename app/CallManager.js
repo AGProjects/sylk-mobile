@@ -783,7 +783,28 @@ export default class CallManager extends events.EventEmitter {
             // options + app.js's callKeepStartConference) so the
             // m=video transceiver is present and "enable my camera"
             // is a track.enabled flip rather than a renegotiation.
-            const inviteeMedia = Object.assign({}, this.outgoingMedia, {audio: true, video: false, callUUID: callUUID});
+            // acceptedInvite: the user already pressed Accept, so
+            // Conference.js must show the conference UI immediately
+            // instead of the "audio conference connecting" path that
+            // keeps the chat/ready screen up until established.
+            //
+            // options.video is NOT a user choice: the Android
+            // notification / IncomingCallActivity have a single Accept
+            // whose action follows the invite's media-type (video
+            // invite → ACTION_ACCEPT_VIDEO). So always join audio, and
+            // when the invite was video set promptCamera — ConferenceBox
+            // then offers the "Enable your camera?" preview as soon as
+            // the conference is up.
+            // Prefer the invite's own media (set from the push / websocket
+            // invite on both platforms); options.video only exists on the
+            // Android accept path — iOS CallKit calls acceptCall(callUUID)
+            // with no options.
+            const inviteWasVideo = !!((conference.outgoingMedia && conference.outgoingMedia.video === true)
+                || (options && options.video === true));
+            utils.timestampedLog('Callkeep: invitee joins conference', callUUID, 'in audio',
+                inviteWasVideo ? '(video invite — will prompt for camera)' : '');
+            const inviteeMedia = Object.assign({}, this.outgoingMedia, {audio: true, video: false, callUUID: callUUID,
+                acceptedInvite: true, promptCamera: inviteWasVideo});
 
             //utils.timestampedLog('Callkeep: will start conference to', conference.room);
             this.conferenceCall(conference.room, inviteeMedia);

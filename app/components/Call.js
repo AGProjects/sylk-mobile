@@ -1,5 +1,5 @@
 import React, { Component } from 'react';
-import { View, StyleSheet } from 'react-native';
+import { View, StyleSheet, TouchableOpacity } from 'react-native';
 import DeferredRTCView from './DeferredRTCView';
 import { Button, IconButton, Text as PaperText } from 'react-native-paper';
 import PropTypes from 'prop-types';
@@ -9,6 +9,8 @@ import autoBind from 'auto-bind';
 import uuid from 'react-native-uuid';
 
 import AudioCallBox from './AudioCallBox';
+import UserIcon from './UserIcon';
+import MaterialCommunityIcon from '@react-native-vector-icons/material-design-icons';
 import LocalMedia from './LocalMedia';
 import VideoBox from './VideoBox';
 import utils from '../utils';
@@ -119,6 +121,12 @@ function randomIntFromInterval(min,max)
 {
     return Math.floor(Math.random()*(max-min+1)+min);
 }
+
+
+
+// Incoming video call panel: if nothing is pressed within this many
+// seconds the call continues as audio.
+const INCOMING_VIDEO_PROMPT_SECONDS = 20;
 
 
 class Call extends Component {
@@ -303,10 +311,24 @@ class Call extends Component {
             }
         }
 
+        // Incoming VIDEO call answered with the camera off (app.js passes
+        // videoMuted=true unless auto-answered / caregiver): start in the
+        // AUDIO view with an "Enable your camera?" panel on top. Audio
+        // only → stay in the audio view; Enable → camera on + video view.
+        // No camera preview — one camera client, opened once by
+        // getUserMedia, gated with track.enabled.
+        const _incomingCameraPrompt = direction === 'incoming'
+            && !!this.props.videoMuted
+            && !audioOnly
+            && !!this.props.call
+            && !this.props.call._sylkCameraPromptHandled
+            && !this.props.call._zrtpStrictNoVideo;
+
         this.state = {
                       call: this.props.call,
                       targetUri: this.props.targetUri,
                       audioOnly: audioOnly,
+                      incomingCameraPrompt: _incomingCameraPrompt,
                       // User-initiated view override, independent of the
                       // negotiated media. When a call carries video
                       // (audioOnly === false) the user can still choose to
@@ -319,7 +341,7 @@ class Call extends Component {
                       // clears this. Only meaningful while audioOnly is
                       // false; on a genuine audio call there's nothing to
                       // switch to.
-                      forceAudioView: false,
+                      forceAudioView: _incomingCameraPrompt,
                       boo: false,
                       remoteUri: remoteUri,
                       remoteDisplayName: remoteDisplayName,
@@ -396,10 +418,15 @@ class Call extends Component {
                       insets: this.props.insets,
                       isLandscape: this.props.isLandscape,
                       }
+
+        // localMedia already present at mount: mute before AudioCallBox's
+        // mount → mediaPlaying → answerCall attaches it.
+        this._muteCameraForIncomingPrompt(this.props.localMedia);
     }
 
     componentDidMount() {
         this.lookupContact();
+        this._syncIncomingPromptTimer();
 
         // !this.state.call: skip startCallWhenReady when a SIP call
         // object is already live. app.js keys <Call> on activeCall.id
@@ -434,6 +461,7 @@ class Call extends Component {
 
     componentWillUnmount() {
         this.ended = true;
+        this._stopIncomingPromptTimer();
         this.answering = false;
         this._cancelUpgradePromptTimer();
         // Stop the media-loss watchdog before any teardown so a poll
@@ -945,6 +973,7 @@ class Call extends Component {
     }
 
 	componentDidUpdate(prevProps, prevState) {
+	  this._syncIncomingPromptTimer();
 	  if (prevState.callContact !== this.state.callContact) {
             this.lookupContact();
       }
@@ -1064,6 +1093,8 @@ class Call extends Component {
         }
 
         if (nextProps.localMedia && !this.state.localMedia) {
+            // Mute BEFORE mediaPlaying → answerCall puts the track on the PC.
+            this._muteCameraForIncomingPrompt(nextProps.localMedia);
             let audioOnly = nextProps.localMedia.getVideoTracks().length === 0 ? true : false;
             this.setState({localMedia: nextProps.localMedia, audioOnly: audioOnly});
             this.mediaPlaying(nextProps.localMedia);
@@ -1078,6 +1109,86 @@ class Call extends Component {
                          insets: nextProps.insets,
                          isLandscape: nextProps.isLandscape
                          });
+    }
+
+    /** While the incoming-call camera prompt is pending, keep the local
+     *  video track muted (track.enabled=false: the encoder is created
+     *  normally, the peer gets silenced frames). Marks the call so
+     *  VideoBox doesn't apply its own one-shot initial mute again. */
+    _muteCameraForIncomingPrompt(media) {
+        if (!this.state || !this.state.incomingCameraPrompt) return;
+        try {
+            const track = media && media.getVideoTracks && media.getVideoTracks()[0];
+            if (!track) return;
+            if (track.enabled !== false) track.enabled = false;
+            if (this.state.call) this.state.call._sylkInitialVideoMuteApplied = true;
+            utils.timestampedLog('[call] incoming video call — camera muted, audio view + Enable camera panel');
+        } catch (e) { /* best effort */ }
+    }
+
+    _localVideoTracks() {
+        const out = [];
+        try {
+            const lm = this.state.localMedia;
+            if (lm && lm.getVideoTracks) out.push(...lm.getVideoTracks());
+            const ls = this.state.call && this.state.call.getLocalStreams && this.state.call.getLocalStreams()[0];
+            if (ls && ls.getVideoTracks) ls.getVideoTracks().forEach(t => { if (out.indexOf(t) === -1) out.push(t); });
+        } catch (e) { /* noop */ }
+        return out;
+    }
+
+    /** Countdown on the incoming video panel: doing nothing means a
+     *  plain voice call (camera stays off), so a user who freezes is
+     *  never left staring at a question. Runs only while the panel is
+     *  up; any choice or unmount stops it. */
+    _syncIncomingPromptTimer() {
+        const showing = !!(this.state.incomingCameraPrompt && !this.state.audioOnly);
+        if (showing && !this._incomingPromptTimer) {
+            this.setState({incomingPromptSecondsLeft: INCOMING_VIDEO_PROMPT_SECONDS});
+            this._incomingPromptTimer = setInterval(() => {
+                if (this.ended) { this._stopIncomingPromptTimer(); return; }
+                const left = (this.state.incomingPromptSecondsLeft || 0) - 1;
+                if (left <= 0) {
+                    utils.timestampedLog('[call] incoming camera prompt: timed out — staying voice only');
+                    this.onIncomingCameraAudioOnly();
+                } else {
+                    // The per-second re-render also picks up the remote
+                    // stream once it arrives (background video).
+                    this.setState({incomingPromptSecondsLeft: left});
+                }
+            }, 1000);
+        } else if (!showing && this._incomingPromptTimer) {
+            this._stopIncomingPromptTimer();
+        }
+    }
+
+    _stopIncomingPromptTimer() {
+        if (this._incomingPromptTimer) {
+            clearInterval(this._incomingPromptTimer);
+            this._incomingPromptTimer = null;
+        }
+    }
+
+    onIncomingCameraEnable() {
+        const call = this.state.call;
+        if (call) {
+            call._sylkCameraPromptHandled = true;
+            call._sylkInitialVideoMuteApplied = true;
+        }
+        this._localVideoTracks().forEach(t => {
+            try { if (t.enabled !== true) t.enabled = true; } catch (e) { /* noop */ }
+        });
+        utils.timestampedLog('[call] incoming camera prompt: Enable — camera on, switching to video view');
+        this._stopIncomingPromptTimer();
+        this.setState({ incomingCameraPrompt: false, forceAudioView: false });
+    }
+
+    onIncomingCameraAudioOnly() {
+        const call = this.state.call;
+        if (call) call._sylkCameraPromptHandled = true;
+        utils.timestampedLog('[call] incoming camera prompt: Audio only — staying in audio view');
+        this._stopIncomingPromptTimer();
+        this.setState({ incomingCameraPrompt: false });
     }
 
     mediaPlaying(localMedia) {
@@ -2311,6 +2422,94 @@ class Call extends Component {
                             <Button mode="contained" onPress={this.onEnableCamera} style={{marginLeft: 8}}>
                                 Enable camera
                             </Button>
+                        </View>
+                    </View>
+                </View>
+            );
+        }
+
+        if (this.state.incomingCameraPrompt && !this.state.audioOnly && box) {
+            // Incoming video call, camera still off. Show the CALLER's
+            // live video full screen (remote stream only — display, no
+            // camera access, so nothing competes with the call's own
+            // capturer) plus two picture buttons. No self view.
+            const bottomInset = (this.state.insets && this.state.insets.bottom) || 0;
+            const topInset = (this.state.insets && this.state.insets.top) || 0;
+            const call = this.state.call;
+            let remoteUrl = null;
+            try {
+                const rs = call && call.getRemoteStreams && call.getRemoteStreams()[0];
+                if (rs && rs.getVideoTracks && rs.getVideoTracks().length > 0) {
+                    remoteUrl = rs.toURL();
+                }
+            } catch (e) { /* no remote stream yet */ }
+            const identity = {
+                uri: this.state.remoteUri || '',
+                name: this.state.remoteDisplayName || '',
+                photo: this.state.photo || this.props.photo,
+            };
+            const secondsLeft = this.state.incomingPromptSecondsLeft || INCOMING_VIDEO_PROMPT_SECONDS;
+            const bigButton = {
+                width: 72, height: 72, borderRadius: 36,
+                justifyContent: 'center', alignItems: 'center',
+            };
+            const label = {color: 'white', fontSize: 16,
+                           marginTop: 8, textAlign: 'center'};
+            return (
+                <View style={{ flex: 1, backgroundColor: 'black' }}>
+                    {/* Audio call view underneath keeps the call alive. */}
+                    {box}
+                    <View style={{...StyleSheet.absoluteFillObject, backgroundColor: 'black', zIndex: 2900}}
+                          pointerEvents="none">
+                        {/* Caller's avatar first; their video covers it
+                            once frames arrive. */}
+                        <View style={{...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'center'}}>
+                            <UserIcon identity={identity} size={160} />
+                        </View>
+                        {remoteUrl ? (
+                            <DeferredRTCView
+                                key={'incoming-remote-' + remoteUrl}
+                                streamURL={remoteUrl}
+                                objectFit="cover"
+                                style={StyleSheet.absoluteFillObject}
+                            />
+                        ) : null}
+                    </View>
+
+                    {/* Soft bottom sheet with the two choices. Voice
+                        quietly counts down: if nothing is pressed the
+                        call just continues as voice. */}
+                    <View style={{
+                        position: 'absolute', left: 16, right: 16,
+                        bottom: bottomInset + 24,
+                        paddingTop: 18, paddingBottom: 14,
+                        borderRadius: 24,
+                        backgroundColor: 'rgba(255,255,255,0.18)',
+                        flexDirection: 'row', justifyContent: 'space-evenly',
+                        zIndex: 3000,
+                    }} pointerEvents="box-none">
+                        <View style={{alignItems: 'center', width: 140}}>
+                            <TouchableOpacity
+                                accessibilityLabel="Audio"
+                                activeOpacity={0.7}
+                                onPress={this.onIncomingCameraAudioOnly}
+                                style={[bigButton, {backgroundColor: 'rgba(255,255,255,0.9)'}]}>
+                                <MaterialCommunityIcon name="phone" size={34} color="#455a64" />
+                            </TouchableOpacity>
+                            <PaperText style={label}>Audio</PaperText>
+                            <PaperText style={{color: 'rgba(255,255,255,0.6)', fontSize: 13, marginTop: 2}}>
+                                {secondsLeft}
+                            </PaperText>
+                        </View>
+                        <View style={{alignItems: 'center', width: 140}}>
+                            <TouchableOpacity
+                                accessibilityLabel="Video"
+                                activeOpacity={0.7}
+                                onPress={this.onIncomingCameraEnable}
+                                style={[bigButton, {backgroundColor: '#66bb6a'}]}>
+                                <MaterialCommunityIcon name="video" size={36} color="white" />
+                            </TouchableOpacity>
+                            <PaperText style={label}>Video</PaperText>
                         </View>
                     </View>
                 </View>

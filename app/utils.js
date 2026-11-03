@@ -1809,7 +1809,7 @@ function isConferenceUri(uri, conferenceDomain) {
     if (semi > -1) dom = dom.substring(0, semi);
     if (!dom) return false;
     if (conferenceDomain && dom === String(conferenceDomain).toLowerCase()) return true;
-    return dom.startsWith('conference.');
+    return dom.startsWith('conference.') || dom.startsWith('videoconference.');
 }
 
 /* Split the address shape check into a strict ASCII form for SIP URIs and a

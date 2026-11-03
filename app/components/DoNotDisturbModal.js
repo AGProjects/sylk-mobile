@@ -1,7 +1,16 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
-  Modal, View, Platform, ScrollView, TouchableWithoutFeedback,
-  KeyboardAvoidingView, Dimensions, TouchableOpacity, NativeModules, AppState,
+    Modal,
+    View,
+    Platform,
+    ScrollView,
+    KeyboardAvoidingView,
+    Dimensions,
+    TouchableOpacity,
+    NativeModules,
+    AppState,
+    Pressable,
+    StyleSheet,
 } from 'react-native';
 import { Text, Button, Divider, SegmentedButtons } from 'react-native-paper';
 import Icon from '@react-native-vector-icons/material-design-icons';
@@ -524,8 +533,9 @@ const DoNotDisturbModal = (props) => {
       onRequestClose={close}
       supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
     >
-      <TouchableWithoutFeedback onPress={close}>
-        <View style={containerStyles.overlay}>
+      <View style={containerStyles.overlay}>
+        {/* Backdrop behind the card instead of TouchableWithoutFeedback wrappers: those grab the responder at touch start and the ScrollView loses pans on Android (see PreferencesModal). */}
+        <Pressable style={StyleSheet.absoluteFillObject} onPress={close} accessibilityLabel="Close" />
           <KeyboardAvoidingView
             behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
             keyboardVerticalOffset={Platform.OS === 'ios' ? 60 : 20}
@@ -533,7 +543,6 @@ const DoNotDisturbModal = (props) => {
             // dragging the Surface's height along with it.
             style={{ maxHeight: _surfaceMaxHeight, alignSelf: 'center', width: '100%' }}
           >
-            <TouchableWithoutFeedback onPress={() => {}}>
               <ThemedModalSurface
                 style={[containerStyles.modalSurface, { maxHeight: _surfaceMaxHeight }]}
               >
@@ -631,10 +640,8 @@ const DoNotDisturbModal = (props) => {
                 </ScrollView>
                 </View>
               </ThemedModalSurface>
-            </TouchableWithoutFeedback>
           </KeyboardAvoidingView>
-        </View>
-      </TouchableWithoutFeedback>
+      </View>
     </Modal>
   );
 };

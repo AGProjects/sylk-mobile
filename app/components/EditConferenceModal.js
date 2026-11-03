@@ -524,7 +524,9 @@ const EditConferenceModal = ({
     // (inside the picker section) is still here and stays
     // contained to its own maxHeight — that one is fine because
     // it doesn't react to layout shifts above it.
-    <View>{/* fragment-equivalent container, no flex effects */}
+    // Held to the Surface's width: the header and help text below must
+    // wrap inside the panel instead of running off its right edge.
+    <View style={{ width: '100%', alignSelf: 'stretch' }}>
       {/* Conference name is hidden while the contact picker is
           open. Two reasons:
             • Vertical space — with Display name + headers + pills
@@ -561,8 +563,8 @@ const EditConferenceModal = ({
           left to wrap as a pure pill list with no inline
           control. Hidden while the picker is open — Done lives
           inside the search bar in that mode. */}
-      <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 4 }}>
-        <Text style={{ fontSize: 14, fontWeight: '600', color: getModalColors().textPrimary, flex: 1 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 4, width: '100%' }}>
+        <Text style={{ fontSize: 14, fontWeight: '600', color: getModalColors().textPrimary, flex: 1, flexShrink: 1, minWidth: 0 }}>
           People to invite when you join the room
         </Text>
         {!pickerOpen && (
@@ -586,7 +588,7 @@ const EditConferenceModal = ({
         )}
       </View>
       {!pickerOpen && (
-        <Text style={{ fontSize: 11, color: '#888', marginBottom: 8 }}>
+        <Text style={{ fontSize: 11, color: '#888', marginBottom: 8, flexShrink: 1 }}>
           Pick from your Blink contacts. These addresses will be invited automatically
           when you start the conference.
         </Text>

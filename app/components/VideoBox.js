@@ -1768,6 +1768,13 @@ class VideoBox extends Component {
         // instantiated by libwebrtc the usual way, but the track
         // emits silenced frames to the encoder so the peer sees
         // nothing of the user until Enable Camera fires.
+        //
+        // The modal has no preview (see renderCameraEnableModal): a
+        // disabled track feeds black to every sink, the local renderer
+        // included, and gating at the sender instead (replaceTrack(null)
+        // before the call is established) leaves libwebrtc without an
+        // encoder — 0 frames after Enable. One camera client, opened
+        // once by getUserMedia; Enable just flips track.enabled.
         if (track.enabled !== false) {
             try { track.enabled = false; }
             catch (e) { console.log('[video-preview] track.enabled=false threw:', (e && e.message) || String(e)); }
@@ -1853,6 +1860,17 @@ class VideoBox extends Component {
             catch (e) { console.log('[video-preview] track.enabled=false (audio-only) threw:', (e && e.message) || String(e)); }
         }
         console.log('[video-preview] audio-only chosen — track stays muted');
+
+        // User picked Audio only: show the audio call layout rather
+        // than the video layout with a black self-view. Same switch as
+        // the toolbar's view toggle (Call.toggleCallView) — media is
+        // untouched, so they can flip back to video view and unmute
+        // the camera later.
+        if (typeof this.props.switchCallView === 'function') {
+            setTimeout(() => {
+                try { this.props.switchCallView(); } catch (e) { /* best effort */ }
+            }, 0);
+        }
 
         // Reflect the muted state on the call overlay's camera button.
         if (!this.state.videoMuted) {
@@ -2130,6 +2148,17 @@ class VideoBox extends Component {
 
     componentWillUnmount() {
         this._isMounted = false;
+        // Kill the 4s overlay auto-hide BEFORE the chrome restore below.
+        // It was never cleared here: tap to show the controls, hang up
+        // within 4s, and the orphaned timer fired toggleFullScreen() on
+        // the dead instance -- callOverlayVisible was still true, so it
+        // took the "hide" branch: StatusBar.setHidden(true) +
+        // Immersive.on() + parent enableFullScreen(), AFTER the
+        // call-terminated / unmount restore had already run. Net result:
+        // status bar and nav bar gone on the ready screen.
+        this.unmounted = true;
+        clearTimeout(this.overlayTimer);
+        this.overlayTimer = null;
         try { if (this._screenSharingSub) this._screenSharingSub.remove(); } catch (e) { /* noop */ }
         try {
             if (this._remoteZoomRaf) {
@@ -2706,6 +2735,30 @@ class VideoBox extends Component {
             }
             this._lastRemoteVideoTrackId = trackId;
 
+            // Re-bind the remote RTCView when the video track it should
+            // show is not the one it bound to. Android's WebRTCView
+            // resolves the track once, when streamURL is set, and never
+            // again for the same URL. The view often mounts before the
+            // remote video track is in the stream (constructor seeds
+            // remoteStream from getRemoteStreams()[0]); 'established' then
+            // sets the SAME stream object → same URL → the view stays
+            // bound to nothing: black remote until the user toggles views
+            // (which remounts VideoBox). A fresh key re-creates the view
+            // against the live track.
+            if (trackId && this._remoteViewTrackId !== trackId) {
+                const _hadView = this._remoteViewTrackId !== undefined;
+                this._remoteViewTrackId = trackId;
+                if (_hadView && !this.unmounted) {
+                    this._remoteRtcMountKey = 'rtc-remote-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+                    console.log('[video-preview] remote video track', trackId, 'arrived after the remote view bound — remounting it');
+                    this.setState(prev => ({ remoteViewEpoch: (prev.remoteViewEpoch || 0) + 1 }));
+                }
+            } else if (!trackId && this._remoteViewTrackId === undefined) {
+                // Bound to a stream with no video track yet — the next
+                // track that shows up must trigger the remount above.
+                this._remoteViewTrackId = null;
+            }
+
             // No live/unmuted remote video track → show the avatar. But if the
             // peer is screen sharing, treat it as active regardless of the
             // track's momentary mute state (sparse screen frames read as muted).
@@ -2852,6 +2905,8 @@ class VideoBox extends Component {
     
 	toggleFullScreen() {
 		//console.log(' --toggleFullScreen');
+		// Never ENTER fullscreen once torn down; leaving is always allowed.
+		if (this.unmounted && this.state.callOverlayVisible) return;
 
 		if (this.state.callOverlayVisible) {			
 			this.setState({callOverlayVisible: false, fullScreen: true});
@@ -5485,7 +5540,13 @@ class VideoBox extends Component {
 
     armOverlayTimer() {
         clearTimeout(this.overlayTimer);
+        this.overlayTimer = null;
+        // Late events (screen-share change, stream callbacks) can land
+        // after unmount; never arm a fullscreen timer on a dead instance.
+        if (this.unmounted) return;
         this.overlayTimer = setTimeout(() => {
+            this.overlayTimer = null;
+            if (this.unmounted) return;
             // Don't drop into fullscreen while the camera-enable modal
             // is up — that would hide the navbar (caller name + menu)
             // behind the modal before the user has answered with
@@ -6432,78 +6493,11 @@ class VideoBox extends Component {
                     pointerEvents="box-none"
                     style={[StyleSheet.absoluteFillObject, { zIndex: 5000, elevation: 50 }]}
                 >
-                    {/* Opaque backdrop — starts BELOW the navbar so the
-                        caller name + kebab menu stay visible. */}
-                    <View style={{position:'absolute', top: _topInset + _headerBarHeight, left:0, right:0, bottom:0, backgroundColor:'#000'}} pointerEvents="auto" />
-
-                    {/* Native RNCamera preview tile. Independent of
-                        webrtc — its own AVCaptureSession (iOS) /
-                        CameraX session (Android) gives us a live
-                        preview that survives the webrtc sender being
-                        gated. */}
-                    <View style={{
-                        position:'absolute',
-                        top: _topInset + _headerBarHeight + 8,
-                        left: 12,
-                        right: 12,
-                        bottom: _bottomInset + 200,
-                        borderRadius: 12,
-                        overflow: 'hidden',
-                        backgroundColor: '#222',
-                    }}>
-                        <DeferredRTCView
-                            // Camera-enable modal preview — the webrtc
-                            // localStream itself, NOT a second (vision-camera)
-                            // capture session. The native
-                            // mediaStreamTrackSetEnabled patch keeps the camera
-                            // capturing while the track is "muted"
-                            // (track.enabled=false) during this modal, so the
-                            // webrtc stream keeps producing frames and shows a
-                            // live preview here. One camera client (webrtc)
-                            // removes the vision-camera<->webrtc handoff that left
-                            // the outbound video at 0 frames after Enable on some
-                            // devices (Sony XQ-EC72). Rendered outside the
-                            // <Portal>s above so the RTCView binds on iOS M124.
-                            key={'vb-modal-preview-' + this._remoteRtcMountKey}
-                            style={{flex: 1}}
-                            objectFit='cover'
-                            streamURL={_modalPreviewUrl}
-                            mirror={this.state.mirror}
-                        />
-                        {/* Top-right camera-flip button — same icon /
-                            size / placement / styling as the audio→
-                            video upgrade preview in Call.js so the
-                            two surfaces look identical. */}
-                        <View style={{position: 'absolute', top: 12, right: 12}}>
-                            <IconButton
-                                icon="camera-flip"
-                                size={28}
-                                onPress={() => {
-                                    // webrtc owns the capture now (the preview is
-                                    // the webrtc localStream), so actually switch
-                                    // the live camera. toggleCamera() calls
-                                    // track._switchCamera() and updates mirror +
-                                    // cameraFacing.
-                                    this.toggleCamera();
-                                }}
-                                style={{backgroundColor: 'rgba(255,255,255,0.85)'}}
-                            />
-                        </View>
-                        {/* Small label showing which camera is active. */}
-                        <View style={{
-                            position: 'absolute',
-                            bottom: 8,
-                            left: 8,
-                            backgroundColor: 'rgba(0,0,0,0.55)',
-                            borderRadius: 8,
-                            paddingHorizontal: 8,
-                            paddingVertical: 3,
-                        }}>
-                            <PaperText style={{ color: '#fff', fontSize: 12 }}>
-                                {this.state.cameraFacing === 'back' ? 'Back camera' : 'Front camera'}
-                            </PaperText>
-                        </View>
-                    </View>
+                    {/* No camera preview: the track is muted (black to
+                        every sink) while this panel is up, and a second
+                        camera client races the call's capturer. Dim the
+                        call screen below the navbar and ask. */}
+                    <View style={{position:'absolute', top: _topInset + _headerBarHeight, left:0, right:0, bottom:0, backgroundColor:'rgba(0,0,0,0.45)'}} pointerEvents="auto" />
 
                     {/* Bottom panel with the question + actions. */}
                     <View style={{
@@ -6524,10 +6518,6 @@ class VideoBox extends Component {
                         <PaperText style={{marginBottom: 12}}>
                             {(this.state.remoteDisplayName || this.state.remoteUri || 'The other party')} is calling with video. Pick whether to start your camera now, or stay audio-only and turn it on later.
                         </PaperText>
-                        {/* Camera-flip lives in the top-right of the
-                            preview tile (matches the audio→video
-                            upgrade screen). Bottom row is just the
-                            Audio-only / Enable-camera actions. */}
                         <View style={{flexDirection: 'row', justifyContent: 'flex-end'}}>
                             <Button onPress={this._onKeepAudioOnly}>Audio only</Button>
                             <Button mode="contained" onPress={this._onEnableCamera} style={{marginLeft: 8}}>Enable camera</Button>

@@ -75,7 +75,10 @@ import abRules from './addressbookRules';
 import exportAnnounce from './ExportAnnounce';
 import abNotify from './addressbookNotify';
 import bulkDelete from './messagesBulkDelete';
+import filesPurge from './filesPurge';
 import acctStorage from './accountStorage';
+import keyStorageLib from './keyStorage';
+import keyReconcile from './keyReconcile';
 import { encodeAvatarBase64 } from './avatarImage';
 import avatarStore, { setContactResolver as setAvatarContactResolver } from './avatars';
 import AvatarConflictModal from './components/AvatarConflictModal';
@@ -1819,6 +1822,9 @@ class Sylk extends Component {
             // Defaults to false: without the server's explicit hint the client
             // keeps all contacts LOCAL and performs no XCAP/[ab] operations.
             addressBookServer: false,
+            // Temporary call links (sylk-config temporaryCallLinks, same values
+            // as addressBookServer): managed from the Call me, maybe? modal.
+            temporaryCallLinks: false,
             serverIsValid: true,
             terminatedReason: null,
             inFocus: true,
@@ -3870,7 +3876,7 @@ class Sylk extends Component {
         this.sendPublicKey(this.state.accountId, true);
     }
 
-    async savePrivateKey(keys) {
+    async savePrivateKey(keys, source=null) {
         // COPY, never alias. `this.state.keyStatus` is handed to ReadyBox /
         // ImportPrivateKeyModal as a prop, and they detect change by comparing
         // prevProps.keyStatus.existsLocal against this.props.keyStatus.existsLocal.
@@ -3916,8 +3922,11 @@ class Sylk extends Component {
 
 		this.updateKeySql(keys);
 
+        // where this key came from, before the escrow check compares it with the escrow
+        if (source) await this._keyRecordProvenance(this.state.accountId, source, keys.public);
+
         setTimeout(() => {
-            try { this._abEnsureSelfKeys(this.state.accountId); } catch (e) {}
+            try { this._keyEscrowEnsure(this.state.accountId); } catch (e) {}
         }, 500);
 
         this._maybeTriggerPushPermissionAfterKeys('savePrivateKey');
@@ -4102,7 +4111,7 @@ class Sylk extends Component {
             this.setState({loading: null, generatingKey: false});
             this.setState({showImportPrivateKeyModal: false});
 
-            this.savePrivateKey(keys);
+            this.savePrivateKey(keys, 'generated');
 
             // Disabled: don't show the "Call me, maybe?" share-your-address
             // modal automatically at first start after enrollment. The user
@@ -5010,7 +5019,14 @@ class Sylk extends Component {
                         updated = 'photo';
                     }
 
-                    if (contact.lastMessageId || contact.publicKey) {
+                    if (this._abIsConferenceUri(contact.uri)) {
+                        // a room is in Conference, never in Messages
+                        if (contact.tags.indexOf('messages') > -1 || contact.tags.indexOf('chat') > -1) {
+                            console.log('[load:update] tags', contact.uri, 'remove Messages: a conference room');
+                            contact.tags = contact.tags.filter(t => t !== 'messages' && t !== 'chat');
+                            updated = 'tags';
+                        }
+                    } else if (contact.lastMessageId || contact.publicKey) {
                         if (contact.tags.indexOf('messages') === -1) {
                             console.log('[load:update] tags', contact.uri, 'add Messages (lastMessageId=' + !!contact.lastMessageId + ' publicKey=' + !!contact.publicKey + ') current tags=[' + (contact.tags || []).join(',') + ']');
                             contact.tags.push('messages');
@@ -11771,7 +11787,7 @@ class Sylk extends Component {
                 // are stale.
                 this._abRestoreFailedSig = null;
                 this._abEscrowVerifiedSig = null;
-                this._abEnsureSelfKeys(account, { force: true, password: newPassword })
+                this._keyEscrowEnsure(account, { force: true, password: newPassword })
                     .catch((e) => {
                         console.log('changeSipPassword: re-escrow of encrypted key failed:', e && e.message);
                     });
@@ -11912,8 +11928,14 @@ class Sylk extends Component {
             utils.timestampedLog('[config] addressBookServer = ' + addressBookServer
                 + (addressBookServer ? '' : ' (contacts stay local, no XCAP operations)'));
 
+            const _tclRaw = configuration.temporaryCallLinks;
+            const temporaryCallLinks = (_tclRaw === true || _tclRaw === 1
+                || (typeof _tclRaw === 'string' && ['1', 'true'].indexOf(_tclRaw.trim().toLowerCase()) !== -1));
+            utils.timestampedLog('[config] temporaryCallLinks = ' + temporaryCallLinks);
+
 			this.setState({
 			               addressBookServer: addressBookServer,
+			               temporaryCallLinks: temporaryCallLinks,
 			               defaultDomain: configuration.defaultDomain,
 			               enrollmentUrl: configuration.enrollmentUrl,
 			               wsUrl: configuration.wsServer,
@@ -15252,6 +15274,7 @@ class Sylk extends Component {
         // orphan reconcile re-establishes the true native state on resume.
         if (nextAppState !== 'active') {
             this._invalidateNativeUnreadCache();
+            this._abMarkGroupsStale('app ' + nextAppState);
         }
 
         if (nextAppState === 'active') {
@@ -15717,6 +15740,7 @@ class Sylk extends Component {
         switch (newState) {
             case 'closed':
                 this.syncRequested = false;
+                this._abMarkGroupsStale('connection closed');
                 if (this.state.connection) {
                     //utils.timestampedLog('[wss] was terminated');
                     this.state.connection.removeListener('stateChanged', this.connectionStateChanged);
@@ -15741,6 +15765,7 @@ class Sylk extends Component {
                 break;
             case 'disconnected':
                 this.syncRequested = false;
+                this._abMarkGroupsStale('connection lost');
                 if (this.registrationFailureTimer) {
                     clearTimeout(this.registrationFailureTimer);
                     this.registrationFailureTimer = null;
@@ -16076,6 +16101,21 @@ class Sylk extends Component {
             // not journalled, so re-list (at most every 10 minutes, never
             // before the first settle).
             avatarStore.onRegistered();
+            // The key escrow in the account storage: asked again while it is not known
+            // (never asked, no connection yet, or failed), and the escrow check run
+            // again once it is, so a key escrowed elsewhere is restored at once.
+            try {
+                if (!this._keyRegisteredAt) this._keyRegisteredAt = Date.now();
+                const _ks = this._keyStoreGet();
+                if (!_ks.known()) {
+                    const _acc = this.state.accountId;
+                    _ks.fetch('registered').then(() => {
+                        if (!_ks.known() || this.state.accountId !== _acc) return;
+                        if (this._abAuthoritativeDataAccount === _acc) this._keyEscrowEnsure(_acc).catch(() => {});
+                        this.generateKeysIfNecessary();     // a decision deferred for the storage's answer
+                    });
+                }
+            } catch (e) { /* never */ }
 
             // Switch completed successfully — drop the guard that was
             // keeping loadAccounts from routing to /login while the
@@ -20498,6 +20538,10 @@ class Sylk extends Component {
             account: accountId,
             password: password,
             displayName: displayName || '',
+            // This device, for the list of the devices that use the account
+            // (SylkServer devices.py, sylk-account devices).
+            deviceId: this.deviceId ? String(this.deviceId) : undefined,
+            deviceName: this._keyStoreDeviceName(),
             // Tell sylk-server (and through it, the Janus SIP plugin) to
             // surface custom X-* headers in incoming-session WebSocket
             // events. Without this, the Janus SIP plugin strips them and
@@ -20694,6 +20738,26 @@ class Sylk extends Component {
                 if (keyStatus.existsLocal) {
                     // key exists in both places
                     if (this.state.keys.public !== keyStatus.serverPublicKey) {
+                        // The escrow decides first when it keeps another key than ours:
+                        // _keyEscrowEnsure -> _keyReconcile adopts it or asks. The
+                        // import-key modal below is only for the case it does not cover
+                        // (the escrow keeps our key, or none, and the server publishes
+                        // another one).
+                        const _ksd = this._keyStoreGet();
+                        const _norm = (k) => String(k || '').replace(/\r/g, '').trim();
+                        if (!_ksd.known()) {
+                            utils.timestampedLog('[pgp] keys are different, deciding once the account storage has answered');
+                            _ksd.fetch('keys different').then(() => {
+                                if (_ksd.known() && this.state.accountId === _ksd.account) this.generateKeysIfNecessary();
+                            });
+                            return;
+                        }
+                        if (_ksd.state === 'present' && _ksd.record
+                                && _norm(_ksd.record.public_key) !== _norm(this.state.keys.public)) {
+                            utils.timestampedLog('[pgp] keys are different, and the escrow keeps another key than this device: reconciling');
+                            this._keyEscrowEnsure(this.state.accountId).catch(() => {});
+                            return;
+                        }
                         utils.timestampedLog('[account] [pgp] keys are different');
                         console.log('[pgp] local public key:\n' + this.state.keys.public);
                         console.log('[pgp] server public key:\n' + keyStatus.serverPublicKey);
@@ -20734,8 +20798,24 @@ class Sylk extends Component {
                 }
             } else {
                 if (!keyStatus.existsLocal) {
-                    console.log('[pgp] key does not exists local nor on server');
-                    this.generateKeys();
+                    // Generated without asking only when nobody has a key: the server
+                    // keeps no public key AND the account storage keeps no escrow.
+                    // Until the storage has said so, wait -- a key made now would be
+                    // made blind.
+                    const _ksg = this._keyStoreGet();
+                    if (!_ksg.known()) {
+                        utils.timestampedLog('[pgp] no key here nor on the server, waiting for the account storage ('
+                            + (_ksg.state || 'not asked') + ') before generating one');
+                        _ksg.fetch('before generating a key').then(() => {
+                            if (_ksg.known() && this.state.accountId === _ksg.account) this.generateKeysIfNecessary();
+                        });
+                    } else if (_ksg.state === 'present') {
+                        utils.timestampedLog('[pgp] no key here nor on the server, but the account storage keeps an escrow: restoring it');
+                        this._keyEscrowEnsure(this.state.accountId).catch(() => {});
+                    } else {
+                        console.log('[pgp] key does not exists local nor on server');
+                        this.generateKeys();
+                    }
                 } else {
                     console.log('[pgp] key exists local but not on server');
                 }
@@ -21327,7 +21407,8 @@ class Sylk extends Component {
             } catch (e) { console.log('[trash] soft-delete failed for', uri, e && e.message); }
         }
         const set = new Set(targets.map(u => u.toLowerCase()));
-        this.setState(prev => ({
+        // Awaited: the server push below reads the contacts as they are now.
+        await new Promise(resolve => this.setState(prev => ({
             allContacts: (prev.allContacts || []).map(c =>
                 (c && ((c.id && markedIds.has(c.id)) || (c.uri && set.has(c.uri.toLowerCase())))) ? {...c, deletedTimestamp: ts, storagePurged: (c.storagePurged || ts)} : c),
             contactSelectMode: false,
@@ -21339,8 +21420,17 @@ class Sylk extends Component {
             // Bump a signal ReadyBox watches to switch to the Deleted folder, so
             // a delete lands the user on the list of deleted contacts.
             gotoDeletedSignal: (prev.gotoDeletedSignal || 0) + 1,
-        }));
+        }), resolve));
         utils.timestampedLog('[trash] moved ' + targets.length + ' contact(s) to Deleted folder @ ' + ts);
+        // Every device shows it deleted: into Blink's Deleted group on the server,
+        // out of the other groups. Marked pending first, so a delete made offline
+        // (or a write that fails) is sent by the next reconcile.
+        const _going = (this.state.allContacts || []).filter(c => c && c.id && markedIds.has(c.id));
+        for (const c of _going) {
+            try { await this._abSetLocalFlag(c, 'serverDeletePending', true); } catch (e) { /* the push below still runs */ }
+        }
+        try { await this._abPushDeletes(_going, 'delete'); }
+        catch (e) { utils.timestampedLog('[trash] Deleted on the server not written: ' + (e && e.message)); }
     }
 
     // MERGE selected contacts (from search multi-select) into ONE. Every URI
@@ -21644,31 +21734,40 @@ class Sylk extends Component {
         if (!contact) return;
         const account = this.state.accountId;
         const wasTombstone = !!contact.deleted;
+        // The server copy is kept when it is still there (in Deleted, as Blink
+        // leaves it): same id on every device. Only a contact deleted from the
+        // server is put again (adopted by URI, else under a new id).
+        const _ab = this.state.connection && this.state.connection.addressbook;
+        const _keepId = !!(contact.remote_id && _ab && Array.isArray(_ab.contacts)
+            && _ab.contacts.some(s => s && s.id === contact.remote_id));
+        const _rid = _keepId ? contact.remote_id : '';
         try {
             await this.ExecuteQuery(
                 'UPDATE contacts SET deleted = 0, deleted_timestamp = NULL, storage_purged = NULL, remote_id = ? WHERE account = ? AND contact_id = ?',
-                ['', account, contact.id]);
+                [_rid, account, contact.id]);
         } catch (e) { console.log('[trash] revive SQL failed', e && e.message); }
         await this._setMessagesDeletedForUri(contact.uri, 0); // un-hide the conversation
         contact.deleted = false;
-        contact.remote_id = '';
+        contact.remote_id = _rid;
         contact.deletedTimestamp = null;
         contact.storagePurged = null;
         this.setState(prev => ({
             allContacts: (prev.allContacts || []).map(x =>
-                (x && x.id === contact.id) ? {...x, deleted: false, deletedTimestamp: null, storagePurged: null, remote_id: ''} : x),
+                (x && x.id === contact.id) ? {...x, deleted: false, deletedTimestamp: null, storagePurged: null, remote_id: _rid} : x),
             // drop it from the Graveyard list if it was a tombstone
             graveyardContacts: (prev.graveyardContacts || []).filter(x => !(x && x.id === contact.id)),
         }));
 
         if (wasTombstone) this.refreshGraveyardCount(); // one tombstone left the Graveyard
-        await this.replicateContact(contact); // adopt-by-URI if present, else addContact (fresh server id)
+        await this.replicateContact(contact); // kept id: update; else adopt-by-URI, else addContact (fresh server id)
+        await this._abLeaveDeleted([contact], 'restore');   // out of Deleted, back into its groups
         // A revived tombstone was not in allContacts (deleted=1 rows aren't
         // loaded) — reload so it reappears as an active contact.
         if (wasTombstone) await this.loadSylkContacts('revive', true);
         utils.timestampedLog('[trash] revived ' + this._abNormalizeUri(contact.uri)
             + (wasTombstone ? ' (from Graveyard)' : '')
-            + ' — cleared deleted/storage_purged/deleted_timestamp, reset server id, re-pushed');
+            + ' — cleared deleted/storage_purged/deleted_timestamp, '
+            + (_keepId ? 'kept server id ' + _rid : 'reset server id') + ', re-pushed');
         // Recorded in the same audit file as the deletions: reading a delete
         // without seeing whether it was later undone has cost us time before.
         this._auditContactEvent(wasTombstone ? 'REVIVE-FROM-GRAVEYARD' : 'REVIVE',
@@ -21820,6 +21919,8 @@ class Sylk extends Component {
             }));
             utils.timestampedLog('[trash] blocked contact ' + this._abNormalizeUri(uri)
                 + ' — purged messages + removeConversation, kept in Blocked group (not graveyarded)');
+            // Out of Deleted on the server, into Blocked (its tag).
+            await this._abLeaveDeleted([contact], 'block');
         } catch (e) {
             console.log('[trash] blockDeletedContact failed', e && e.message);
         }
@@ -21937,12 +22038,31 @@ class Sylk extends Component {
         // false and the camera-preview Start-call countdown bar
         // doesn't appear mid-reconnect. Fresh starts (no reconnect
         // flag) clear it as before.
+        // Accepted conference invite (CallManager.acceptCall): the user
+        // usually isn't in the room's chat (push / notification accept),
+        // so select the room contact — the audio-connecting underlay
+        // (ready()) then shows the room's chat instead of whatever screen
+        // was up, until the conference is established.
+        let _callContact = this.state.selectedContact;
+        if (options.acceptedInvite) {
+            try {
+                const _room = this.lookupContact(targetUri, true, true);
+                if (_room) {
+                    _callContact = _room;
+                    utils.timestampedLog('[call] accepted conference invite — showing chat of', targetUri, 'while connecting');
+                }
+            } catch (e) { /* keep current selection */ }
+        }
+
         const _reconnectStartSetState = {
             targetUri: targetUri,
             outgoingCallUUID: callUUID,
-            callContact: this.state.selectedContact,
+            callContact: _callContact,
             participantsToInvite: participantsToInvite
         };
+        if (options.acceptedInvite && _callContact) {
+            _reconnectStartSetState.selectedContact = _callContact;
+        }
         if (!options.reconnect) {
             _reconnectStartSetState.reconnectingCall = false;
         }
@@ -23914,6 +24034,46 @@ class Sylk extends Component {
             RNCallKeep.setAudioRoute(call.id, 'Earpiece');
         }
     }
+
+    // Temporary call links of the account (SylkServer call_links.py), over the
+    // sylkrtc account-call-links request: action list | create | update | remove.
+    // Resolves to {action, code, link, links}; rejects with the server's error.
+    callLinks = (action, options = {}) => new Promise((resolve, reject) => {
+        const account = this.state.account;
+        if (!account) {
+            reject(new Error('Not connected to the server'));
+            return;
+        }
+        if (typeof account.callLinks !== 'function') {
+            utils.timestampedLog('[call-links] sylkrtc Account has no callLinks(): stale bundle or unpatched react-native-sylkrtc');
+            reject(new Error('This build of the app does not support call links'));
+            return;
+        }
+        const opts = Object.assign({}, options);
+        if (action === 'create') {
+            opts.deviceId = this.deviceId ? String(this.deviceId) : undefined;
+            opts.deviceName = this._keyStoreDeviceName();
+        }
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            utils.timestampedLog('[call-links]', action, 'no answer from the server');
+            reject(new Error('The server did not answer'));
+        }, 15000);
+        account.callLinks(action, opts, (error, answer) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (error) {
+                utils.timestampedLog('[call-links]', action, 'failed:', error);
+                reject(new Error(error));
+                return;
+            }
+            utils.timestampedLog('[call-links]', action, (answer.links || []).length, 'links');
+            resolve(answer);
+        });
+    });
 
     toggleCallMeMaybeModal() {
         this.setState({showCallMeMaybeModal: !this.state.showCallMeMaybeModal});
@@ -26625,6 +26785,39 @@ class Sylk extends Component {
         } catch (e) { return 0; }
     }
 
+    // The messages Delete Permanently erases for these contacts (by their uri,
+    // as in the Deleted folder): every message of every address they list,
+    // hidden ones included (a contact in the Deleted folder has its messages
+    // hidden), call and system rows left out. One query, so a message between
+    // two of the addresses counts once.
+    // Edit from the Deleted folder: the contact is not the open one, so the
+    // navigation bar is told which contact its editor is for.
+    editDeletedContact = (contact) => {
+        if (!contact) return;
+        this.setState({editContactRequest: {contact, at: Date.now()}});
+    }
+
+    deletedContactsMessageCount = async (uris) => {
+        try {
+            const keys = new Set();
+            for (const uri of (uris || [])) {
+                const c = this.lookupContact(uri);
+                const list = c ? (this.getAllContactUris(c) || [c.uri]) : [uri];
+                list.filter(Boolean).forEach(u => keys.add(String(u).toLowerCase()));
+            }
+            const us = [...keys];
+            if (!us.length) return 0;
+            const ph = us.map(() => '?').join(',');
+            const res = await this.ExecuteQuery(
+                'SELECT COUNT(*) AS c FROM messages WHERE account = ? '
+                + 'AND (lower(from_uri) IN (' + ph + ') OR lower(to_uri) IN (' + ph + ')) '
+                + 'AND (system IS NULL OR system = 0) '
+                + "AND (call_id IS NULL OR call_id = '')",
+                [this.state.accountId, ...us, ...us]);
+            return (res && res.rows && res.rows.length) ? (res.rows.item(0).c || 0) : 0;
+        } catch (e) { return null; }
+    }
+
     // Re-entrancy guard. The conversation-delete path can fire the same delete
     // in a burst (observed ~8x per contact), each one retrying the server op;
     // an in-flight key collapses the duplicates into a single delete.
@@ -27220,7 +27413,7 @@ class Sylk extends Component {
 
         if (public_key && private_key) {
             let new_keys = {private: private_key, public: public_key}
-            this.savePrivateKey(new_keys);
+            this.savePrivateKey(new_keys, 'imported');
             status = 'Private key copied successfully';
 
             if (this.state.account) {
@@ -29980,6 +30173,7 @@ class Sylk extends Component {
                 }
                 file_transfer.local_url = local_url;
                 file_transfer.paused = false;
+                delete file_transfer.purged;      // downloaded again on purpose: kept again
 
                 this.ExecuteQuery("UPDATE messages set metadata = ? where msg_id = ?", [JSON.stringify(file_transfer), id]).then((results) => {
                     //console.log('File transfer updated', id);
@@ -31797,7 +31991,8 @@ class Sylk extends Component {
 				// server keeps stale membership and the group reads back as
 				// out-of-sync forever. replicateGroup needs a server id.
 				if (missedRemoved && contact.remote_id) {
-					this.replicateGroup(contact);
+					// only Missed: the other groups are none of this action's business
+					this.replicateGroup(contact, {only: ['missed']});
 				}
 			}
         }
@@ -32142,6 +32337,12 @@ class Sylk extends Component {
         // on-disk/in-flight guards. It only bypasses the transient
         // sync-in-progress gate (an on-screen file shouldn't wait for sync).
         const _viewport = !!(opts && opts.viewport);
+        // Removed to free disk space (Storage → Free up space, or a purge from
+        // another device): only a tap downloads it again, never on its own,
+        // not even on screen -- or the space would fill up again behind the user.
+        if (file_transfer && file_transfer.purged) {
+            return;
+        }
         // Deny auto-download of ENCRYPTED material before a private key exists
         // on this device — there's no point fetching what we can't decrypt, and
         // it avoids stranding the bubble on "Decrypting…". (Plaintext transfers
@@ -32291,6 +32492,197 @@ class Sylk extends Component {
         }
     }
     
+    // ─── Storage → Free up space ──────────────────────────────────────────
+    // The files of file transfers on this device, per contact, type and age
+    // (FreeUpSpaceModal), removed to free disk space with the messages kept:
+    // a file the server still has is downloaded again with a tap. The other
+    // devices of the account are told the criteria (application/sylk-files-purge)
+    // and remove the same files on their own disks. Pure parts: filesPurge.js.
+    // Spec: docs/messages/sylk-files-purge.md
+
+    // Transfer folders that hold files: <Documents>/<account>/<peer>/<id>/.
+    // Only folders a file transfer message points to are ever used (see
+    // filesPurge.buildRows): journal/, addressbook/, messages/ and the
+    // per-contact calls/ live under the account folder too.
+    async _scanTransferFolders() {
+        const accountDir = RNFS.DocumentDirectoryPath + '/' + this.state.accountId;
+        const folders = [];
+        let peers;
+        try {
+            if (!(await RNFS.exists(accountDir))) return folders;
+            peers = await RNFS.readDir(accountDir);
+        } catch (e) {
+            return folders;
+        }
+        for (const peer of peers) {
+            if (!peer.isDirectory()) continue;
+            let transfers;
+            try { transfers = await RNFS.readDir(peer.path); } catch (e) { continue; }
+            for (const t of transfers) {
+                if (!t.isDirectory()) continue;
+                let entries;
+                try { entries = await RNFS.readDir(t.path); } catch (e) { continue; }
+                const files = [];
+                let mtimeMs = 0;
+                for (const f of entries) {
+                    if (!f.isFile() || f.name.startsWith('.')) continue;
+                    files.push({name: f.name, size: Number(f.size) || 0});
+                    const m = f.mtime ? new Date(f.mtime).getTime() : 0;
+                    if (m > mtimeMs) mtimeMs = m;
+                }
+                if (files.length) folders.push({peer: peer.name, id: t.name, path: t.path, mtimeMs, files});
+            }
+        }
+        return folders;
+    }
+
+    async _fileTransferRows() {
+        const rows = [];
+        try {
+            const results = await this.ExecuteQuery("SELECT msg_id, category, metadata, from_uri, to_uri, direction, unix_timestamp, timestamp FROM messages"
+                + " WHERE account = ? AND content_type = 'application/sylk-file-transfer' AND (deleted IS NULL OR deleted = 0)", [this.state.accountId]);
+            for (let i = 0; i < results.rows.length; i++) rows.push(results.rows.item(i));
+        } catch (e) {
+            console.log('[purge] reading the file transfers failed', e && e.message);
+        }
+        return rows;
+    }
+
+    // {rows, names}: the modal's rows (filesPurge.buildRows) and the display
+    // name of each contact that has files.
+    loadFreeSpaceInventory = async () => {
+        if (!this.state.accountId) return {rows: [], names: {}};
+        const [sqlRows, folders] = await Promise.all([this._fileTransferRows(), this._scanTransferFolders()]);
+        const rows = filesPurge.buildRows(sqlRows, folders);
+        const names = {};
+        for (const r of rows) {
+            if (r.contact in names) continue;
+            let name = null;
+            try {
+                const ct = (this.lookupContacts(r.contact) || [])[0];
+                name = (ct && (ct.name || ct.displayName)) || null;
+            } catch (e) { /* the URI alone */ }
+            names[r.contact] = name;
+        }
+        utils.timestampedLog('[purge] ' + rows.length + ' file transfers take '
+            + utils.formatBytes(filesPurge.totalSize(rows)) + ' on this device');
+        return {rows, names};
+    };
+
+    // Remove the files of these rows; their messages stay, marked purged (no
+    // automatic download brings them back, a tap does). Only inside the
+    // account's own folder.
+    async _removeTransferFiles(rows, src) {
+        const account = this.state.accountId;
+        const base = RNFS.DocumentDirectoryPath + '/' + account + '/';
+        const stamp = new Date().toISOString();
+        let removed = 0;
+        let freed = 0;
+        let errors = 0;
+        const ids = [];
+        for (const r of rows) {
+            if (r.leftover || !r.msgId || !r.folder || !r.folder.startsWith(base)) continue;
+            let ok = true;
+            for (const f of r.files) {
+                try {
+                    await RNFS.unlink(r.folder + '/' + f.name);
+                    removed += 1;
+                    freed += Number(f.size) || 0;
+                } catch (e) {
+                    ok = false;
+                    errors += 1;
+                    console.log('[purge] cannot remove', r.folder + '/' + f.name, e && e.message);
+                }
+            }
+            if (!ok) continue;
+            ids.push(r.msgId);
+            try {
+                const res = await this.ExecuteQuery('SELECT metadata, image FROM messages WHERE account = ? AND msg_id = ?', [account, r.msgId]);
+                if (res.rows.length) {
+                    const item = res.rows.item(0);
+                    let meta = {};
+                    try { meta = JSON.parse(item.metadata) || {}; } catch (e) { /* keep {} */ }
+                    delete meta.local_url;
+                    meta.purged = stamp;
+                    const image = item.image && String(item.image).replace(/^file:\/\//, '').startsWith(r.folder) ? null : item.image;
+                    await this.ExecuteQuery('UPDATE messages SET metadata = ?, local_url = NULL, image = ? WHERE account = ? AND msg_id = ?',
+                        [JSON.stringify(meta), image, account, r.msgId]);
+                }
+            } catch (e) {
+                console.log('[purge] cannot update message', r.msgId, e && e.message);
+            }
+        }
+        utils.timestampedLog('[purge] removed ' + removed + ' files (' + utils.formatBytes(freed) + ') of '
+            + ids.length + ' file transfers' + (errors ? ', ' + errors + ' errors' : '') + ', ' + src);
+        if (ids.length) {
+            if (this.state.selectedContact) this.getMessages(this.state.selectedContact, {origin: 'files-purge'});
+            this._scheduleStorageRecompute(500);
+        }
+        return {removed, freed, errors, ids};
+    }
+
+    // From FreeUpSpaceModal: the other devices are told first (criteria only),
+    // then the files go here. selection: {kind, contact, olderThanDays}.
+    freeUpSpace = async (rows, selection, announce = true) => {
+        if (!rows || !rows.length) return null;
+        let announced = false;
+        if (announce && this.state.account) {
+            const payload = filesPurge.buildPayload({
+                kind: selection.kind,
+                contact: selection.contact,
+                olderThanDays: selection.olderThanDays,
+                deviceId: this.deviceId,
+                id: uuid.v4(),
+            });
+            try {
+                this.state.account.sendMessage(this.state.accountId, JSON.stringify(payload), filesPurge.API_CONTENT_TYPE, {skipDisposition: true});
+                announced = true;
+                utils.timestampedLog('[purge] announced files purge ' + payload.files_purge_id + ' ('
+                    + filesPurge.describe(filesPurge.parse(payload).payload.criteria) + ') to the other devices');
+            } catch (e) {
+                utils.timestampedLog('[purge] announcing the files purge failed: ' + (e && e.message ? e.message : e));
+            }
+        }
+        const result = await this._removeTransferFiles(rows, 'free up space');
+        return {...result, announced};
+    };
+
+    // application/sylk-files-purge from another device of the account: remove
+    // the files that match here. Live and from the journal; a second delivery
+    // finds nothing left to remove.
+    async applyFilesPurge(content, src, messageId = null) {
+        const parsed = filesPurge.parse(content);
+        if (parsed.error) {
+            utils.timestampedLog('[purge] Files purge ignored: ' + parsed.error + ', message ' + (messageId || '(no id)') + ', src=' + src);
+            return null;
+        }
+        const p = parsed.payload;
+        if (p.deviceId && p.deviceId === this.deviceId) return null;   // our own echo
+        if (!this._appliedFilesPurges) this._appliedFilesPurges = new Set();
+        if (this._appliedFilesPurges.has(p.id)) return null;
+        if (!this.state.accountId) return null;
+        this._appliedFilesPurges.add(p.id);
+
+        let contactUris = null;
+        if (p.criteria.contact) {
+            const set = new Set([p.criteria.contact]);
+            try {
+                for (const ct of (this.lookupContacts(p.criteria.contact) || [])) {
+                    for (const u of (this.getAllContactUris(ct) || [])) {
+                        if (u) set.add(u);
+                    }
+                }
+            } catch (e) { /* the bare URI */ }
+            contactUris = Array.from(set);
+        }
+        const {rows} = await this.loadFreeSpaceInventory();
+        const selected = filesPurge.matches(rows, p.criteria, contactUris);
+        utils.timestampedLog('[purge] Files purge ' + p.id + ' (' + filesPurge.describe(p.criteria) + ') from '
+            + (p.deviceId || 'another device') + ', ' + src + ': ' + selected.length + ' file transfers here');
+        if (!selected.length) return {removed: 0, freed: 0, errors: 0, ids: []};
+        return this._removeTransferFiles(selected, 'files purge ' + p.id + ', ' + src);
+    }
+
     async purgeFiles() {
 		fixDirectoryStructure(this.state.accountId);
 	}
@@ -37654,20 +38046,16 @@ class Sylk extends Component {
             return;
         }
 
-        // HARDENING: a conversation-remove may only bury a contact when that
-        // contact is ALSO gone from the authoritative XCAP addressbook. If the
-        // URI is still a LIVE server contact, this remove is spurious — a
-        // misbehaving/other client reacting to a dedup, or a stale re-broadcast —
-        // and acting on it would drop a contact that still exists into the
-        // Deleted folder. Ignore it. A genuine delete removes the contact from
-        // the server too, so its URI is absent here and the remove proceeds.
+        // A conversation removal removes a conversation, not a contact: whether
+        // a contact is deleted is said by Blink's Deleted group on the server
+        // (_abApplyDeletedGroup). So for a contact still on the server only its
+        // messages are hidden. A contact gone from the server was deleted for
+        // good elsewhere: it goes through the Deleted folder to the Graveyard,
+        // as before.
+        let _liveOnServer = false;
         if (this._abServerUriSet) {
             const _liveKey = (this._abNormServerUri(uri) || uri || '').toLowerCase();
-            if (this._abServerUriSet.has(_liveKey)) {
-                utils.timestampedLog('[trash] removeConversation: IGNORED for '
-                    + this._abNormalizeUri(uri) + ' — still a live contact on the server');
-                return;
-            }
+            _liveOnServer = this._abServerUriSet.has(_liveKey);
         }
 
         // Re-entrancy guard — the live event and the journal replay can both
@@ -37723,6 +38111,15 @@ class Sylk extends Component {
                             + new Date(actionMs).toISOString() + ')');
                         continue;
                     }
+                }
+                if (_liveOnServer) {
+                    // Hidden (deleted = 1, recoverable) up to the action time; the
+                    // contact stays where it is.
+                    await this._setMessagesDeletedForUri(uri, 1, actionMs !== null ? actionMs : undefined);
+                    try { this._syncContactMessagesToLegacy(); } catch (e) {}
+                    utils.timestampedLog('[trash] removeConversation: hid the conversation of '
+                        + this._abNormalizeUri(contact.uri) + ' (removed on another device; the contact stays)');
+                    continue;
                 }
                 if (contact.deletedTimestamp) {
                     // This device already moved the contact to the Deleted folder.
@@ -38911,6 +39308,17 @@ class Sylk extends Component {
 				continue;
 			}
 
+			// Files purge from another device of the account (Storage → Free up
+			// space, Blink's Data manager): files removed, messages kept.
+			if (message.contentType === filesPurge.CONTENT_TYPE) {
+				try {
+					await this.applyFilesPurge(message.content, 'journal', message.id);
+				} catch (e) {
+					utils.timestampedLog('[message] journal files purge failed', message.id, e && e.message);
+				}
+				continue;
+			}
+
 			// A call recording of ours, before anything reads its
 			// addresses. It was uploaded from this account to itself, so
 			// by its addresses alone it is a conversation with ourselves
@@ -39553,20 +39961,18 @@ class Sylk extends Component {
     //
     // Holding matters because the modal is a dead-end question for a user whose
     // key is about to arrive by itself: it asks them to fetch the key off another
-    // device while _abRestoreSelfKeys is seconds away from decrypting the escrow
-    // on their own contact. Two situations must hold it:
+    // device while _keyEscrowRestore is seconds away from decrypting the escrow
+    // in the account storage. Two situations must hold it:
     //
     //   1. The escrow is there and we hold the password -> the restore will run.
-    //   2. The server addressbook has NOT been read yet for this account -> we
+    //   2. The account storage has NOT answered yet for this account -> we
     //      cannot yet know whether an escrow exists, and claiming "no key
-    //      available" before looking at the self contact is simply false. This is
-    //      the case the first version missed: on a warm reload contacts are
-    //      already 'ready', so the modal was raised immediately, five seconds
-    //      before the addressbook arrived and the restore succeeded
-    //      (2026-08-23 iOS, modal at 12:44:34, restored at 12:44:40).
+    //      available" before asking is simply false (on a warm reload contacts
+    //      are already 'ready', so the modal was raised seconds before the
+    //      restore succeeded: 2026-08-23 iOS).
     //
     // Every hold is released by _releaseHeldKeyModal — from each failing path in
-    // _abRestoreSelfKeys, from _abEnsureSelfKeys when there is no escrow at all,
+    // _keyEscrowRestore, from _keyEscrowEnsure when there is no escrow at all,
     // and from a 15s backstop timer — so a held modal can never be stranded.
     _surfaceOrHoldKeyModal(origin) {
         if (this.state.keys && this.state.keys.private) {
@@ -39575,18 +39981,17 @@ class Sylk extends Component {
             return;
         }
 
-        const _serverDataIn = this._abServerDataAccount === this.state.accountId;
+        const _ks = this._keyStore;
+        // known(), not answered(): a failed or timed-out fetch says nothing about
+        // whether an escrow exists
+        const _storageIn = !!(_ks && _ks.account === this.state.accountId && _ks.known());
 
-        if (!_serverDataIn || this._abSelfEscrowRestorable()) {
+        if (!_storageIn || this._keyEscrowRestorable()) {
             this._pendingKeyModal = true;
             utils.timestampedLog('[pgp] import-key modal held (' + origin + ') — '
-                + (_serverDataIn ? 'escrowed key on own contact, trying restore first'
-                                 : 'server addressbook not read yet, cannot know if a key escrow exists'));
-            if (this._heldKeyModalTimer) clearTimeout(this._heldKeyModalTimer);
-            this._heldKeyModalTimer = setTimeout(() => {
-                this._heldKeyModalTimer = null;
-                this._releaseHeldKeyModal('restore never reported back (15s)');
-            }, 15000);
+                + (_storageIn ? 'escrowed key in the account storage, trying restore first'
+                              : 'account storage not answered yet, cannot know if a key escrow exists'));
+            this._armHeldKeyModalBackstop();
             return;
         }
 
@@ -39595,14 +40000,38 @@ class Sylk extends Component {
         setTimeout(() => { if (!this.unmounted) this.setState({ showImportPrivateKeyModal: true }); }, 0);
     }
 
-    // True when our own contact carries an escrowed private key AND we hold the
-    // account password needed to decrypt it — i.e. _abRestoreSelfKeys has a real
+    // The backstop of a held import-key modal. While the account storage has not
+    // said whether it keeps an escrow it keeps waiting: before registration
+    // (no connection, nothing can be asked) for as long as it takes, after it for
+    // at most 60s. Once the storage is known, 15s for the restore to report back.
+    _armHeldKeyModalBackstop() {
+        if (this._heldKeyModalTimer) clearTimeout(this._heldKeyModalTimer);
+        this._heldKeyModalTimer = setTimeout(() => {
+            this._heldKeyModalTimer = null;
+            if (!this._pendingKeyModal) return;
+            const ks = this._keyStore;
+            const known = !!(ks && ks.account === this.state.accountId && ks.known());
+            if (!known) {
+                const registeredFor = this._keyRegisteredAt ? Date.now() - this._keyRegisteredAt : 0;
+                if (this.state.registrationState !== 'registered' || registeredFor < 60000) {
+                    this._armHeldKeyModalBackstop();
+                    return;
+                }
+                this._releaseHeldKeyModal('the account storage did not answer within 60s of registration');
+                return;
+            }
+            this._releaseHeldKeyModal('restore never reported back (15s)');
+        }, 15000);
+    }
+
+    // True when the account storage keeps an escrowed private key AND we hold the
+    // account password needed to decrypt it — i.e. _keyEscrowRestore has a real
     // chance of producing a key, so the import-key modal should wait for it.
-    _abSelfEscrowRestorable() {
+    _keyEscrowRestorable() {
         try {
             if (!(this.state.password && this.state.password.trim())) return false;
-            const selfServer = this._abSelfServerContact();
-            const serverKeys = this._abParseSelfKeys(selfServer);
+            const ks = this._keyStore;
+            const serverKeys = ks && ks.account === this.state.accountId && ks.state === 'present' ? ks.record : null;
             return !!(serverKeys && serverKeys.private_key && serverKeys.public_key);
         } catch (e) {
             return false;
@@ -39610,15 +40039,15 @@ class Sylk extends Component {
     }
 
     // Release a modal held by the branch above. Called from every path in
-    // _abRestoreSelfKeys that ends without a key, so a held modal can never be
+    // _keyEscrowRestore that ends without a key, so a held modal can never be
     // stranded — the user always ends up with either a key or the dialog.
     // "Have we finished asking whether a key is coming?" — false from sign-in
-    // until we have either restored a key, generated one, or actually READ the
-    // self contact and found no escrow on it. Everything that tells the user
+    // until we have either restored a key, generated one, or the account storage
+    // answered that it keeps no escrow. Everything that tells the user
     // they have no private key (the red ReadyBox banner, the chat's "Cannot send
     // messages" bar) must wait for this: at startup `keyStatus.existsLocal ===
     // false` merely means "not loaded yet", and announcing key loss during the
-    // seconds before the addressbook arrives is a false alarm — the escrow
+    // seconds before the account storage answers is a false alarm — the escrow
     // restore lands right after it.
     _markKeyEscrowChecked(reason) {
         if (this.state.keyEscrowChecked) return;
@@ -40067,6 +40496,12 @@ class Sylk extends Component {
             return;
         }
 
+        // Files purge relayed by the server to every device of the account.
+        if (message.contentType === filesPurge.CONTENT_TYPE) {
+            this.applyFilesPurge(message.content, 'live', message.id);
+            return;
+        }
+
         if (message.content.startsWith('?OTR')) {
             return;
         }
@@ -40452,6 +40887,7 @@ class Sylk extends Component {
                     || message.contentType === 'application/sylk-conversation-read'
                     || message.contentType === 'application/sylk-message-remove'
                     || message.contentType === bulkDelete.CONTENT_TYPE
+                    || message.contentType === filesPurge.CONTENT_TYPE
                     || acctStorage.isControlType(message.contentType)
                     || message.contentType === 'message/imdn')) {
             return;
@@ -43157,7 +43593,10 @@ class Sylk extends Component {
 			this._dropLocationRequest(fromUri, requestId, 'no public key for sender (no established chat)');
 			return;
 		}
-		this._locationEngine.pendingLocationRequests[fromUri] = {requestId, expiresAt, fromUri};
+		const imdn = metadataContent._imdnId
+			? {id: metadataContent._imdnId, timestamp: metadataContent._imdnTimestamp, wantsDisplay: !!metadataContent._wantsDisplay}
+			: null;
+		this._locationEngine.pendingLocationRequests[fromUri] = {requestId, expiresAt, fromUri, imdn};
 		// User-visible breadcrumb in the chat log.
 		try {
 			utils.timestampedLog('[location] [meet] LOCATION REQUEST RECEIVED ←', fromUri, '— request', requestId.slice(0, 8));
@@ -43212,6 +43651,7 @@ class Sylk extends Component {
 			fromUri: entry.fromUri,
 			requestId: entry.requestId,
 			expiresAt: entry.expiresAt,
+			imdn: entry.imdn || null,
 		};
 		delete this._locationEngine.pendingLocationRequests[uri];
 		// Present immediately (setTimeout 0 just to hop off the current
@@ -43268,6 +43708,7 @@ class Sylk extends Component {
 				fromUri: entryCopy.fromUri,
 				requestId: entryCopy.requestId,
 				expiresAt: entryCopy.expiresAt,
+				imdn: entryCopy.imdn,
 				policyAcknowledged,
 				permissionLevel,
 				plainShareLive,
@@ -43295,7 +43736,7 @@ class Sylk extends Component {
 			this._locationRequestModalDismissTimerId = null;
 		}
 		this.setState({locationRequestModal: {
-			show: false, fromUri: null, requestId: null, expiresAt: null,
+			show: false, fromUri: null, requestId: null, expiresAt: null, imdn: null,
 			permissionLevel: null, plainShareLive: false,
 		}});
 	}
@@ -43306,12 +43747,26 @@ class Sylk extends Component {
 	// grant); kind 'fixed' arms a plain timed live share for durationMs.
 	// Absent or malformed falls back to the one-shot, which is what this
 	// handler did before the picker existed.
+	// The user answered the request modal (either way): they saw it, so the
+	// requester gets 'displayed', as for a message read. A modal that timed out
+	// unanswered sends nothing (it surfaces as unread instead).
+	_sendLocationRequestDisplayed(src) {
+		const imdn = src && src.imdn;
+		if (!imdn || !imdn.wantsDisplay || !imdn.id || !src.fromUri) return;
+		try {
+			this.sendDispositionNotification(
+				{id: imdn.id, timestamp: imdn.timestamp, from_uri: src.fromUri, content_type: 'application/sylk-location-sharing'},
+				'displayed');
+		} catch (e) { /* noop */ }
+	}
+
 	_acceptLocationRequest(option) {
 		const src = this.state.locationRequestModal || {};
 		const fromUri = src.fromUri;
 		const requestId = src.requestId;
 		const expiresAt = src.expiresAt;
 		if (!fromUri) return;
+		this._sendLocationRequestDisplayed(src);
 		if (typeof expiresAt === 'number' && expiresAt <= Date.now()) {
 			console.log('[location] [meet] location request expired, ignoring', 'id=', requestId);
 			return;
@@ -43362,7 +43817,10 @@ class Sylk extends Component {
 	// Decline is silent — same convention as meeting request. Sender
 	// gets no response either way; their kebab can offer a re-send if
 	// they want to nudge.
-	_declineLocationRequest() { /* no-op */ }
+	_declineLocationRequest() {
+		// no answer goes back, only the 'displayed' receipt (it was seen)
+		this._sendLocationRequestDisplayed(this.state.locationRequestModal || {});
+	}
 
 	// "Please share your current location." Fire-and-forget; the peer sees
 	// a Yes/No modal (from the push or the live message) and answers one-shot.
@@ -45240,6 +45698,12 @@ class Sylk extends Component {
         if (message.contentType === bulkDelete.CONTENT_TYPE) {
             this.saveLastSyncId(message.id, false, message.timestamp);
             this.applyMessagesBulkDelete(message.content, 'live (carbon)', message.id);
+            return;
+        }
+
+        if (message.contentType === filesPurge.CONTENT_TYPE) {
+            this.saveLastSyncId(message.id, false, message.timestamp);
+            this.applyFilesPurge(message.content, 'live (carbon)', message.id);
             return;
         }
 
@@ -47707,6 +48171,13 @@ class Sylk extends Component {
                     delete _mfields.value;
                     _mfields.messageId = wire.sessionId || wire.messageId || message.id;
                     _mfields.uri = uri;
+                    if (wire.action === 'location_request') {
+                        // What a 'displayed' IMDN needs once the user answers the modal.
+                        _mfields._imdnId = message.id;
+                        _mfields._imdnTimestamp = message.timestamp;
+                        _mfields._wantsDisplay = !!(message.dispositionNotification
+                            && message.dispositionNotification.indexOf('display') > -1);
+                    }
                     this.handleLocationPayload(uri, JSON.stringify(_mfields), true);
                     utils.timestampedLog('[location] incoming', wire.action, 'from', uri, 'ref=', wire.sessionId || wire.meeting_session_id || wire.messageId);
                 } catch (e) {}
@@ -48525,8 +48996,28 @@ class Sylk extends Component {
                         delete _rf.value;
                         _rf.messageId = _lwire.sessionId || _lwire.messageId || message.id;
                         _rf.uri = message.sender.uri;
+                        // A location request takes delivery and display receipts as a
+                        // message does. 'display' missing from the journal entry means
+                        // it was already seen (as for texts): no receipt then. An
+                        // expired request is never answered, so it gets none either.
+                        const _rdn = message.dispositionNotification || [];
+                        const _rwantsDisplay = _rdn.indexOf('display') > -1;
+                        if (_lwire.action === 'location_request') {
+                            _rf._imdnId = message.id;
+                            _rf._imdnTimestamp = message.timestamp;
+                            _rf._wantsDisplay = _rwantsDisplay;
+                        }
                         this.handleLocationPayload(message.sender.uri, JSON.stringify(_rf), true);
                         utils.timestampedLog('[location] journal replay', _lwire.action, _rf.messageId);
+                        if (_lwire.action === 'location_request' && _rwantsDisplay
+                                && _rdn.indexOf('positive-delivery') > -1) {
+                            const _rexp = this._parseExpiresToMs(_lwire.expires);
+                            if (_rexp != null && Date.now() < _rexp) {
+                                this.sendDispositionNotification(
+                                    {id: message.id, timestamp: message.timestamp, from_uri: message.sender.uri, content_type: message.contentType},
+                                    'delivered');
+                            }
+                        }
                     } catch (e) {}
                 }
                 // meeting_end: journaled + replayed like location_stop. Route it
@@ -49168,6 +49659,8 @@ class Sylk extends Component {
 	_abIsLocalDomain = abRules.isLocalDomain;
 
 	_abIsIpDomain = abRules.isIpDomain;
+	// Bonjour or LAN (private, loopback, link-local IP, .local): never in the shared addressbook.
+	_abIsLanAddress = abRules.isLanAddress;
 
 	// R5: conference URI whose username starts with '0' is an anomaly -> purge.
 	_abIsConferenceAnomaly = (uri) => this._abRules.isConferenceAnomaly(uri);
@@ -49660,18 +50153,8 @@ class Sylk extends Component {
 	            ? this._abMigratedMark.v : undefined;
 	        const mark = ourMark || existingMark;
 	        if (mark != null && String(mark).length) attrs.MigratedVersion = String(mark);
-	        // Self-contact PGP key escrow. The account keypair is carried on the
-	        // user's own XCAP contact as a JSON `keys` attribute so it replicates to
-	        // their other devices: { private_key (symmetrically encrypted with the
-	        // account password), public_key, device, timestamp }. Preserve any value
-	        // the server already carries and stamp ours once computed (see
-	        // _abEnsureSelfKeys), so an unrelated self-contact write (privacy /
-	        // MigratedVersion) never drops the escrowed key.
-	        const existingKeys = selfS && selfS.attributes ? selfS.attributes.keys : undefined;
-	        const ourKeys = (this._abSelfKeysAttr && this._abSelfKeysAttr.acc === this.state.accountId)
-	            ? this._abSelfKeysAttr.v : undefined;
-	        const keysVal = ourKeys || existingKeys;
-	        if (keysVal != null && String(keysVal).length) attrs.keys = String(keysVal);
+	        // The PGP key escrow is no longer carried here (the old `keys`
+	        // attribute): it lives in the account storage (_keyEscrowEnsure).
 	    } else {
 	        // Write these EXPLICITLY, true or false. Only setting them when the
 	        // tag is present meant turning a flag off omitted the attribute, and
@@ -50090,6 +50573,11 @@ class Sylk extends Component {
 	// from the URI, not from a tag.
 	_abIsDeviceLocalGroup = abRules.isDeviceLocalGroup;
 
+	// A group another client owns (Blink's Deleted): never adopted as a tag,
+	// never created, never written from here (addressbookRules.isForeignGroup).
+	_abIsForeignGroup = abRules.isForeignGroup;
+	_abIsForeignTag = abRules.isForeignTag;
+
 	// The same question for a group that does not exist on the server yet, where
 	// only the name can answer it: create the categories we know a kind for
 	// (Calls), never the purely derived ones (Messages, Recent).
@@ -50139,7 +50627,7 @@ class Sylk extends Component {
 	_abConferenceName = (name, uri) => this._abRules.conferenceName(name, uri);
 
 	// Whether a contact legitimately belongs to a tag's group: 'tel' needs a real
-	// phone number; 'calls' excludes conference contacts; other tags accept any.
+	// phone number; 'calls' and 'messages' exclude conference contacts; other tags accept any.
 	_abContactQualifiesForTag = (c, tag) => this._abRules.contactQualifiesForTag(c, tag);
 
 	previewGroupMigration = (source = 'server') => {
@@ -50613,54 +51101,26 @@ class Sylk extends Component {
 	        // forever, burying the contact in the Deleted folder). That server-side
 	        // issue has since been fixed, so the redundant entry is now removed
 	        // outright instead of being left as a cosmetic leftover.
+	        //
+	        // The rule of every client (Blink fold, Blink Qt merge_duplicates,
+	        // sylk-addressbook --check): an address in two contacts makes them ONE
+	        // contact. Contacts are clustered by any shared canonical address,
+	        // transitively (A shares one with B, B with C), not only by an
+	        // identical set. The survivor is the lowest id by CODE-POINT order --
+	        // what Python's min() gives on Blink: localeCompare (ICU) orders '_' and
+	        // case differently, and two clients keeping different copies delete the
+	        // contact everywhere. The survivor takes over what the copies carried:
+	        // every address it lacks, a user-given name when its own is only an
+	        // address (the most recently modified named copy), and their groups --
+	        // not Deleted unless every copy was deleted, not Messages for a
+	        // conference room, and Blocked is logged, not decided. Before, the
+	        // copies' memberships were lost with them.
 	        try {
-	            const _byUriSet = {};
-	            for (const s of sContacts) {
-	                const uris = this._abServerUris(s);
-	                if (!uris.length) continue;
-	                const k = uris.slice().sort().join('|');
-	                (_byUriSet[k] = _byUriSet[k] || []).push(s);
-	            }
-	            for (const arr of Object.values(_byUriSet)) {
-	                if (arr.length < 2) continue;
-	                const _sorted = arr.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
-	                // Keeper = lowest id by string sort — deterministic, so every device
-	                // independently picks the same survivor. The local contact adopts
-	                // this id; the rest are dropped.
-	                const keeper = _sorted[0];
-	                for (const dup of arr) {
-	                    if (dup === keeper) continue;
-	                    utils.timestampedLog('[ab] [get] fold-dup: ' + this._abServerUris(dup).join(', ')
-	                        + ' → relink to keeper=' + keeper.id + ' (deleting dup=' + dup.id + ')');
-	                    // ADOPT: relink every local contact off the duplicate onto the keeper.
-	                    const _relink = (this.state.allContacts || []).filter(c => c && c.remote_id === dup.id);
-	                    for (const c of _relink) {
-	                        c.remote_id = keeper.id;
-	                        await this.saveSylkContact(c.uri, c, 'addressbook-foldlink');
-	                        utils.timestampedLog('[ab] [get] fold-dup: relinked '
-	                            + this._abNormalizeUri(c.uri) + ' → ' + keeper.id);
-	                    }
-	                    // DELETE the duplicate from the server: keep the lowest-id
-	                    // keeper, remove the loser. The removeConversation cascade
-	                    // this used to trigger has been fixed server-side, so the
-	                    // redundant XCAP entry is now removed outright.
-	                    await this._abExec('deleteContact ' + dup.id + ' (fold-dup loser of '
-	                        + this._abServerUris(dup).join(', ') + ')',
-	                        cb => ab.deleteContact(dup.id, cb));
-	                    // Drop any group left empty by removing this duplicate.
-	                    for (const g of (ab.groups || [])) {
-	                        if (this._abIsPurgeGroup(g.name)) continue;
-	                        const members = (Array.isArray(g.contacts) ? g.contacts : []).filter(m => m && m.id);
-	                        if (members.some(m => m.id === dup.id) && members.filter(m => m.id !== dup.id).length === 0) {
-	                            if (this._abGroupIsShared(g)) {
-	                                utils.timestampedLog('[ab] [heal] KEEP empty server group "' + this._abCapitalizeGroup(g.name) + '" id=' + g.id + ' kind="' + this._abGroupKind(g) + '" -- cross-client group, emptying it here is not a reason to delete it');
-	                                continue;
-	                            }
-	                            await this._abExec('deleteGroup ' + g.name + ' (emptied by fold-dup delete)',
-	                                cb => ab.deleteGroup(g.id, cb));
-	                        }
-	                    }
-	                }
+	            const _folded = await this._abFoldDuplicateContacts(ab, sContacts);
+	            // the rest of this pass works on the snapshot: a deleted copy must not
+	            // be repaired, filed or put back by it
+	            for (let i = sContacts.length - 1; i >= 0; i--) {
+	                if (sContacts[i] && _folded.has(sContacts[i].id)) sContacts.splice(i, 1);
 	            }
 	        } catch (e) { console.log('[ab] fold-dup error', e && e.message); }
 
@@ -51371,7 +51831,7 @@ class Sylk extends Component {
 	            for (const _g of sGroups) {
 	                const _gName = this._abCapitalizeGroup(_g.name);
 	                const _gKey = _gName.toLowerCase();
-	                if (_gKey === 'conference' || this._abIsDeviceLocalGroup(_gKey, _g)) continue;
+	                if (_gKey === 'conference' || this._abIsDeviceLocalGroup(_gKey, _g) || this._abIsForeignGroup(_g)) continue;
 	                const _gMembers = Array.isArray(_g.contacts) ? _g.contacts : [];
 	                const _inGroup = _gMembers.some(m => m && (m.id === s.id
 	                    || this._abServerUris(m).some(mu => this._abServerUris(s).includes(mu))));
@@ -51492,6 +51952,7 @@ class Sylk extends Component {
 			const localGroupMembers = {};
 			const addMember = (key, c) => {
 				if (!c || !c.remote_id) return;        // member must exist on the server
+				if (c.deletedTimestamp) return;         // in the Deleted folder: in Deleted only
 				(localGroupMembers[key] = localGroupMembers[key] || []).push(c);
 			};
 			localSyncable.forEach(c => {
@@ -51513,6 +51974,7 @@ class Sylk extends Component {
 				// the same kind, and _abCreateGroup re-reads the live set by kind so
 				// two clients racing cannot end up with two of them.
 				if (this._abIsDeviceLocalName(n)) continue;
+				if (this._abIsForeignTag(n)) continue;     // Blink's Deleted is never created from here
 				// Re-check the LIVE server group set (another path may have
 				// created it since the snapshot was taken) to avoid a duplicate.
 				if ((ab.groups || []).some(g => this._abGroupKey(g) === n)) continue;
@@ -51537,7 +51999,7 @@ class Sylk extends Component {
 				for (const g of sGroups) {
 					if (!g || g.id == null) continue;
 					const key = this._abGroupKey(g);
-					if (key === 'conference' || this._abIsDeviceLocalGroup(key, g) || this._abIsPurgeGroup(g.name)) continue;
+					if (key === 'conference' || this._abIsDeviceLocalGroup(key, g) || this._abIsPurgeGroup(g.name) || this._abIsForeignGroup(g)) continue;
 					const want = localGroupMembers[key] || [];
 					if (!want.length) continue;
 					const serverIds = new Set((Array.isArray(g.contacts) ? g.contacts : []).map(m => m && m.id).filter(Boolean));
@@ -51571,6 +52033,7 @@ class Sylk extends Component {
 	            const key = this._abGroupKey(g);
 	            if (key === 'conference') continue;                // URI-derived, handled separately
 	            if (this._abIsDeviceLocalGroup(key, g)) continue;  // messages/chat/recent stay per-device; a kinded group is shared
+	            if (this._abIsForeignGroup(g)) continue;           // Blink's Deleted: not a group of this app
 	            const wantTag = this._abTagForGroup(g);
 	            // Never adopt a FLAG tag from a server group. These are settings,
 	            // not groups — and 'autoanswer' in particular is PER DEVICE. While
@@ -51780,6 +52243,7 @@ class Sylk extends Component {
 	    if (this._avatarStoreReady) return;
 	    this._avatarStoreReady = true;
 	    avatarStore.deviceId = this.deviceId ? String(this.deviceId) : null;
+	    avatarStore.deviceName = this._keyStoreDeviceName();
 	    avatarStore._log = (line) => utils.timestampedLog(line);
 	    setAvatarContactResolver(this._avatarContactFor);
 	    avatarStore.configure({
@@ -51952,6 +52416,59 @@ class Sylk extends Component {
 	    const sender = String((message.sender && message.sender.uri) || '').toLowerCase().replace(/^sip:/, '');
 	    if (sender && sender !== acc.toLowerCase()) return;
 	    avatarStore.handleChanged(message.content, acc);
+	    // The key escrow (keys/pgp-private): another device wrote or removed it.
+	    // Fetch it, then run the escrow check again, so a key escrowed elsewhere
+	    // is restored here without waiting for an addressbook load.
+	    const ks = this._keyStoreGet();
+	    if (ks.handleChanged(message.content)) {
+	        ks.fetch('changed on another device').then(() => {
+	            if (this.state.accountId === acc && this._abAuthoritativeDataAccount === acc) {
+	                this._keyEscrowEnsure(acc).catch(() => {});
+	            }
+	        });
+	    }
+	};
+
+	// ===== PGP key escrow in SylkServer account storage ======================
+	//
+	// Spec: SylkServer docs/PRIVATE-KEY-STORAGE.md. The state machine is
+	// app/keyStorage.js (KeyStore); requests go through react-native-sylkrtc
+	// (account.fetchPrivateKey / storePrivateKey). The storage is the only
+	// escrow: the old `keys` attribute on the own XCAP contact is no longer
+	// read or written. Log lines are tagged [keys] [storage].
+
+	_keyStoreDeviceName = () => {
+	    const os = Platform.OS === 'ios' ? 'iOS' : Platform.OS === 'android' ? 'Android' : String(Platform.OS);
+	    return 'Sylk on ' + (DEVICE_LABEL || 'unknown device') + ' (' + os + ')';
+	};
+
+	// The KeyStore of the current account, with the current connection as its transport.
+	_keyStoreGet = () => {
+	    if (!this._keyStore) {
+	        this._keyStore = new keyStorageLib.KeyStore({
+	            btoa, atob,
+	            deviceName: this._keyStoreDeviceName(),
+	            log: (line) => utils.timestampedLog(line),
+	        });
+	    }
+	    const ks = this._keyStore;
+	    ks.deviceId = this.deviceId ? String(this.deviceId) : null;
+	    const acc = this.state.accountId || null;
+	    if (ks.account !== acc) ks.setAccount(acc);
+	    const account = this.state.account;
+	    const timed = (start) => new Promise((resolve, reject) => {
+	        // an older gateway may never answer: never hold the escrow check for long
+	        const timer = setTimeout(() => reject(new Error('no answer in 15s')), 15000);
+	        start((error, privateKey) => {
+	            clearTimeout(timer);
+	            if (error) reject(error); else resolve(privateKey);
+	        });
+	    });
+	    ks.setTransport(account && typeof account.fetchPrivateKey === 'function' ? {
+	        fetch: (etag) => timed((cb) => account.fetchPrivateKey(etag, cb)),
+	        store: (options) => timed((cb) => account.storePrivateKey(options, cb)),
+	    } : null);
+	    return ks;
 	};
 
 	// ===== application/sylk-addressbook-update ==============================
@@ -52367,6 +52884,154 @@ class Sylk extends Component {
 	// presence are carried through untouched -- a pass that rewrites more than
 	// it has to is a pass nobody dares run twice -- and the uri ids are kept, so
 	// nothing downstream sees a URI it has never met before.
+	// Fold the server contacts that share an address into the lowest id (see the
+	// call in syncGroupsTable). Plans from the snapshot, then: survivor update,
+	// group updates, loser deletes, local rows relinked.
+	_abFoldDuplicateContacts = async (ab, sContacts) => {
+	    const contacts = (sContacts || []).filter(s => s && s.id);
+	    const keysOf = (s) => this._abServerUris(s).map(u => String(u).trim().toLowerCase()).filter(Boolean);
+	    const parent = new Map();
+	    const find = (x) => {
+	        while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); }
+	        return x;
+	    };
+	    const cmp = (a, b) => (a < b ? -1 : (a > b ? 1 : 0));      // code-point, as Blink
+	    const owner = new Map();
+	    const byId = new Map();
+	    for (const s of contacts) {
+	        const keys = keysOf(s);
+	        if (!keys.length) continue;
+	        const id = String(s.id);
+	        byId.set(id, s);
+	        if (!parent.has(id)) parent.set(id, id);
+	        for (const k of keys) {
+	            if (!owner.has(k)) { owner.set(k, id); continue; }
+	            const ra = find(owner.get(k)), rb = find(id);
+	            if (ra !== rb) {
+	                if (cmp(ra, rb) < 0) parent.set(rb, ra); else parent.set(ra, rb);
+	            }
+	        }
+	    }
+	    const clusters = new Map();
+	    for (const id of byId.keys()) {
+	        const r = find(id);
+	        if (!clusters.has(r)) clusters.set(r, []);
+	        clusters.get(r).push(byId.get(id));
+	    }
+	    const groups = (ab.groups || []).filter(g => g && g.id && !this._abIsPurgeGroup(g.name));
+	    const memberIds = (g) => (Array.isArray(g.contacts) ? g.contacts : []).map(m => m && m.id).filter(Boolean);
+	    const deleted = groups.find(g => g.id === '_deleted') || null;
+	    const blocked = groups.find(g => this._abGroupKind(g) === 'blocked')
+	        || groups.find(g => g.id === '_blocked')
+	        || groups.find(g => this._abCapitalizeGroup(g.name) === 'Blocked') || null;
+	    const userNamed = (s) => {
+	        const n = String((s && s.name) || '').trim().toLowerCase();
+	        if (!n) return false;
+	        for (const u of (Array.isArray(s.uris) ? s.uris : [])) {
+	            if (!u || !u.uri) continue;
+	            if (n === String(u.uri).trim().toLowerCase() || n === String(this._abNormServerUri(u.uri) || '').toLowerCase()) return false;
+	        }
+	        return true;
+	    };
+	    // group id -> {group, members: [member objects]} -- the members as they will be
+	    const groupEdits = new Map();
+	    const folded = new Set();       // ids of the deleted copies, returned
+	    const editOf = (g) => {
+	        if (!groupEdits.has(g.id)) groupEdits.set(g.id, { group: g, members: (Array.isArray(g.contacts) ? g.contacts : []).filter(m => m && m.id) });
+	        return groupEdits.get(g.id);
+	    };
+	    for (const members of clusters.values()) {
+	        if (members.length < 2) continue;
+	        const sorted = members.slice().sort((a, b) => cmp(String(a.id), String(b.id)));
+	        const keeper = sorted[0];
+	        const losers = sorted.slice(1);
+	        const ids = new Set(sorted.map(s => String(s.id)));
+	        const changes = [];
+	        // the keeper's payload: its own record, with every address it lacks
+	        const payload = this._abCanonicalServerContact(keeper);
+	        payload.name = keeper.name || payload.name;      // the fold does not rename; echo repair is its own pass
+	        const have = new Set(payload.uris.map(u => u.uri));
+	        for (const l of losers) {
+	            for (const p of this._abCanonicalServerContact(l).uris) {
+	                if (have.has(p.uri)) continue;
+	                have.add(p.uri);
+	                payload.uris.push(Object.assign({}, p, { default: false }));
+	                changes.push('+uri ' + p.uri + ' (from ' + l.id + ')');
+	            }
+	        }
+	        if (!userNamed(keeper)) {
+	            const named = losers.filter(userNamed);
+	            if (named.length) {
+	                const stamp = (s) => String((s.attributes && s.attributes.modified_at) || '');
+	                const donor = named.slice().sort((a, b) => cmp(stamp(a) + '|' + a.id, stamp(b) + '|' + b.id)).pop();
+	                changes.push('name "' + (keeper.name || '') + '" -> "' + donor.name + '" (from ' + donor.id + ')');
+	                payload.name = donor.name;
+	            }
+	        }
+	        // the groups of the copies
+	        const room = payload.uris.some(u => this._abIsConferenceUri(u.uri));
+	        const allDeleted = !!deleted && [...ids].every(id => memberIds(deleted).includes(id));
+	        for (const g of groups) {
+	            const inside = memberIds(g);
+	            const keeperIn = inside.includes(String(keeper.id));
+	            const loserIn = losers.some(l => inside.includes(String(l.id)));
+	            if (deleted && g.id === deleted.id && keeperIn && !allDeleted) {
+	                const e = editOf(g);
+	                e.members = e.members.filter(m => m.id !== keeper.id);
+	                changes.push('-group ' + this._abCapitalizeGroup(g.name));
+	            }
+	            if (loserIn) {
+	                const e = editOf(g);
+	                e.members = e.members.filter(m => !losers.some(l => l.id === m.id));
+	            }
+	            if (keeperIn || !loserIn) continue;
+	            if (deleted && g.id === deleted.id) continue;          // all deleted: the keeper already is
+	            if (g.id === '_messages' && room) continue;            // no room in Messages
+	            if (blocked && g.id === blocked.id) {
+	                utils.timestampedLog('[ab] [heal] fold-dup: ' + losers.filter(l => inside.includes(String(l.id))).map(l => l.id).join(',')
+	                    + ' in Blocked, ' + keeper.id + ' is not: not merged, block it by hand if it should be');
+	                continue;
+	            }
+	            const e = editOf(g);
+	            if (!e.members.some(m => m.id === keeper.id)) e.members.push(payload);
+	            changes.push('+group ' + this._abCapitalizeGroup(g.name));
+	        }
+	        utils.timestampedLog('[ab] [heal] fold-dup: keep ' + keeper.id + ' "' + (payload.name || '') + '" drop '
+	            + losers.map(l => l.id).join(',') + (changes.length ? ' -- ' + changes.join('; ') : ''));
+	        if (changes.some(c => c.startsWith('+uri') || c.startsWith('name'))) {
+	            const ok = await this._abExecWhy('merge', 'updateContact ' + keeper.id + ' (fold-dup keeper)',
+	                cb => ab.updateContact(payload, cb), { kind: 'contact', id: keeper.id });
+	            if (!ok) {
+	                utils.timestampedLog('[ab] [heal] fold-dup: cannot update ' + keeper.id + ', leaving this cluster alone');
+	                groupEdits.clear();
+	                continue;
+	            }
+	        }
+	        for (const l of losers) {
+	            const relink = (this.state.allContacts || []).filter(c => c && c.remote_id === l.id);
+	            for (const c of relink) {
+	                c.remote_id = keeper.id;
+	                await this.saveSylkContact(c.uri, c, 'addressbook-foldlink');
+	                utils.timestampedLog('[ab] [get] fold-dup: relinked ' + this._abNormalizeUri(c.uri) + ' → ' + keeper.id);
+	            }
+	        }
+	        // groups before the deletes: the losers' memberships go to the keeper first
+	        for (const { group, members: m } of groupEdits.values()) {
+	            await this._abExecWhy('merge', 'updateGroup ' + this._abCapitalizeGroup(group.name) + ' (fold-dup)',
+	                cb => ab.updateGroup({ id: group.id, name: this._abCapitalizeGroup(group.name),
+	                    attributes: group.attributes || {}, contacts: m }, cb), { kind: 'group', id: group.id });
+	            group.contacts = m;
+	        }
+	        groupEdits.clear();
+	        for (const l of losers) {
+	            const ok = await this._abExecWhy('merge', 'deleteContact ' + l.id + ' (fold-dup loser of ' + keeper.id + ')',
+	                cb => ab.deleteContact(l.id, cb), { kind: 'contact', id: l.id });
+	            if (ok) folded.add(l.id);
+	        }
+	    }
+	    return folded;
+	};
+
 	_abCanonicalServerContact = (s) => {
 		const isTel = (u) => {
 			try { return !!utils.isPhoneNumber(u, this.state.defaultConferenceDomain); }
@@ -52376,13 +53041,16 @@ class Sylk extends Component {
 		const wasDefault = this._abChosenDefaultUri(s);
 		const byUri = new Map();
 		for (const u of list) {
+			// An address on one network only is not kept in the shared document.
+			if (this._abIsLanAddress(u.uri)) continue;
 			const phone = isTel(u.uri);
 			const uri = phone ? this._abCanonicalPstn(u.uri) : String(u.uri).trim().toLowerCase();
 			if (!uri || byUri.has(uri)) continue;      // two spellings collapsing into one
 			byUri.set(uri, {
 				id: u.id || this._abGenerateServerId(),
 				uri: uri,
-				type: phone ? 'tel' : (u.type || 'sip'),
+				// types are stored lowercase, the rule of every client
+				type: phone ? 'tel' : String(u.type || 'sip').toLowerCase(),
 				attributes: u.attributes || {},
 				default: u.uri === wasDefault,
 			});
@@ -52390,8 +53058,12 @@ class Sylk extends Component {
 		const uris = [...byUri.values()];
 		if (uris.length && !uris.some(u => u.default)) uris[0].default = true;
 		const def = uris.find(u => u.default) || uris[0] || null;
+		// A conference room is never subscribed to: the conference server takes
+		// only the conference event and rejects presence and dialog (the rule of
+		// every client, room-subscription).
+		const room = this._abIsRoomOnly(s);
 		const carry = (src) => (src && typeof src.policy === 'string')
-			? { policy: src.policy, subscribe: !!src.subscribe }
+			? { policy: src.policy, subscribe: !room && !!src.subscribe }
 			: { policy: 'default', subscribe: false };
 		// A name that is only an echo of the address follows the address. The
 		// contact literally called '+31618853125@sylk.link' is not named, it is
@@ -52431,6 +53103,13 @@ class Sylk extends Component {
 		};
 	};
 
+	// Whether every address of a server contact is a conference room (a contact
+	// that also has a person's address keeps its subscriptions).
+	_abIsRoomOnly = (s) => {
+		const list = (s && Array.isArray(s.uris) ? s.uris : []).filter(u => u && u.uri);
+		return list.length > 0 && list.every(u => this._abIsConferenceUri(u.uri));
+	};
+
 	// Repair the PSTN contacts on the server, once per account per session.
 	//
 	// A phone number stored WITH a domain is not a cosmetic difference. Blink
@@ -52461,10 +53140,17 @@ class Sylk extends Component {
 		};
 		const phoneContacts = [];
 		const drifted = [];
+		const lanOnly = [];
 		for (const s of (sContacts || [])) {
 			if (!s || !s.id) continue;
 			const list = (Array.isArray(s.uris) ? s.uris : []).filter(u => u && u.uri);
 			if (!list.length) continue;
+			// Every address on one network only (a Bonjour neighbour, a LAN host):
+			// the contact means nothing to the other devices sharing the document.
+			if (list.every(u => this._abIsLanAddress(u.uri))) {
+				lanOnly.push(s);
+				continue;
+			}
 			if (list.some(u => isTel(u.uri))) phoneContacts.push(s);
 			// Drift is an address the shared document should be spelling another
 			// way: a PSTN number that is not canonical. Plus a name that is only
@@ -52472,16 +53158,40 @@ class Sylk extends Component {
 			const payload = this._abCanonicalServerContact(s);
 			const moved = [];
 			for (const u of list) {
-				if (isTel(u.uri)) {
+				if (this._abIsLanAddress(u.uri)) {
+					moved.push({ from: u.uri, to: '(removed)', why: 'lan-address' });
+					continue;
+				}
+				const phone = isTel(u.uri);
+				if (phone) {
 					const want = this._abCanonicalPstn(u.uri);
 					if (want !== u.uri) moved.push({ from: u.uri, to: want, why: 'type=tel' });
-					continue;
+				} else if (String(u.uri).trim().toLowerCase() !== u.uri) {
+					// SIP addresses are stored lowercase, the rule of every client
+					moved.push({ from: u.uri, to: String(u.uri).trim().toLowerCase(), why: 'lowercase' });
+				}
+				const wantType = phone ? 'tel' : String(u.type || 'sip').toLowerCase();
+				if (u.type && u.type !== wantType) {
+					moved.push({ from: u.uri + ' type ' + u.type, to: wantType, why: 'lowercase' });
+				}
+			}
+			for (const event of ['presence', 'dialog']) {
+				if (s[event] && s[event].subscribe && !(payload[event] && payload[event].subscribe)) {
+					moved.push({ from: event + ' subscribe', to: 'off', why: 'room-subscription' });
 				}
 			}
 			const renamed = (payload.name || '') !== ((s && s.name) || '');
 			if (moved.length || renamed) {
 				drifted.push({ contact: s, moved, payload, renamed });
 			}
+		}
+
+		for (const s of lanOnly) {
+			const addresses = (s.uris || []).map(u => u && u.uri).filter(Boolean).join(', ');
+			utils.timestampedLog('[ab] [heal] lan-address: delete contact ' + s.id + ' "' + (s.name || '')
+				+ '", its addresses are on one network only: ' + addresses);
+			await this._abExecWhy('lan-address', 'deleteContact ' + s.id + ' (lan-address)',
+				cb => ab.deleteContact(s.id, cb), { kind: 'contact', id: s.id });
 		}
 
 		for (const { contact, moved, payload, renamed } of drifted) {
@@ -52621,6 +53331,27 @@ class Sylk extends Component {
 		});
 		await this._abFileIntoKindGroup(ab, this._abGroupKinds.conference, 'Conference',
 			rooms, 'conference rooms');
+
+		// And no room is in Messages (the rule of every client): one another
+		// client, or an older version of this one, filed there is taken out.
+		const roomIds = new Set((sContacts || []).filter(s => {
+			if (!s || !s.id) return false;
+			const uris = (Array.isArray(s.uris) ? s.uris : []).map(u => u && u.uri).filter(Boolean);
+			return uris.some(u => this._abIsConferenceUri(u));
+		}).map(s => s.id));
+		const messages = ((ab && ab.groups) || []).find(g => g && this._abGroupKey(g) === 'messages');
+		if (messages && roomIds.size) {
+			const members = (Array.isArray(messages.contacts) ? messages.contacts : []).filter(m => m && m.id);
+			const kept = members.filter(m => !roomIds.has(m.id));
+			if (kept.length !== members.length) {
+				utils.timestampedLog('[ab] [heal] rooms out of Messages: ' + members.filter(m => roomIds.has(m.id))
+					.map(m => (m.name || m.id)).join(', '));
+				await this._abExecWhy('rooms-out-of-messages', 'updateGroup Messages (-' + (members.length - kept.length) + ' rooms)',
+					cb => ab.updateGroup({ id: messages.id, name: this._abCapitalizeGroup(messages.name),
+						attributes: messages.attributes || {}, contacts: kept }, cb),
+					{ kind: 'group', id: messages.id });
+			}
+		}
 	};
 
 	// The one place a group is created on the server.
@@ -52811,63 +53542,40 @@ class Sylk extends Component {
 	    } catch (e) { utils.timestampedLog('[ab] [migrate] write self marker error', e && e.message); return false; }
 	};
 
-	// ---- Self-contact PGP key escrow -------------------------------------------
-	// The user's own XCAP "self" contact carries a JSON `keys` attribute holding
-	// the account keypair so it replicates across the user's devices:
+	// ---- PGP key escrow (account storage, keys/pgp-private) --------------------
+	// The account keypair is escrowed in the SylkServer account storage so the
+	// user's other devices can adopt it (SylkServer docs/PRIVATE-KEY-STORAGE.md):
 	//   { private_key, public_key, device, timestamp }
 	// `private_key` is symmetrically encrypted with the ACCOUNT PASSWORD (never
 	// stored in clear), exactly like the email / broadcast backup paths. The
 	// public key, the writing device label, and an ISO timestamp travel in clear
 	// so any device can see which device escrowed the key and when.
 	//
-	// Per authoritative load:
-	//   - keys present on the self contact -> log device + timestamp, do nothing.
-	//   - keys absent                      -> encrypt + build + upload to server.
+	// The escrow formerly kept as a `keys` attribute on the own XCAP contact is
+	// no longer read or written.
 
-	// Parse the server-side `keys` attribute (JSON text) into an object, or null.
-	_abParseSelfKeys = (selfServer) => {
-	    try {
-	        const raw = selfServer && selfServer.attributes ? selfServer.attributes.keys : undefined;
-	        if (raw == null || !String(raw).length) return null;
-	        const obj = (typeof raw === 'string') ? JSON.parse(raw) : raw;
-	        return (obj && typeof obj === 'object') ? obj : null;
-	    } catch (e) {
-	        utils.timestampedLog('[ab] [keys] self keys attribute present but unparseable:', e && e.message);
-	        return null;
-	    }
-	};
-
-	// Ensure the account keypair is escrowed on the self contact. Idempotent and
-	// best-effort: only writes when the attribute is missing on the server.
-	async _abEnsureSelfKeys(account, options = {}) {
+	// Ensure the account keypair is escrowed in the account storage. Idempotent
+	// and best-effort: restores when this device has no key, writes when the
+	// storage keeps none (or a superseded / unreadable one).
+	async _keyEscrowEnsure(account, options = {}) {
 	    const force = !!options.force;
 	    try {
-	        const ab = this.state.connection && this.state.connection.addressbook;
-	        if (!ab || !account) return;
-
-	        // Never write while a snapshot anomaly is latched (empty/failed XCAP
-	        // fetch). selfServerContact/serverKeys are read from that snapshot, so
-	        // both come back "absent" and we'd addContact a fresh self entry into
-	        // the broken document — seeding a near-empty addressbook that defeats
-	        // the empty-snapshot safety gate on the next fetch (mass-tombstone
-	        // incident, 2026-07-03). Covers ALL call sites incl. password change.
-	        if (this._abSnapshotAnomaly) {
-	            utils.timestampedLog('[ab] [keys] snapshot anomaly active — skipping key escrow');
-	            return;
-	        }
+	        if (!account) return;
 
 	        const keys = this.state.keys;
 	        const hasLocal = !!(keys && keys.private && keys.public);
 
-	        const selfServer = this._abSelfServerContact();
-	        const serverKeys = this._abParseSelfKeys(selfServer);
+	        // Wait for the storage's answer (or failure) before deciding.
+	        const ks = this._keyStoreGet();
+	        if (!ks.answered()) await ks.fetch('escrow check');
+	        if (this.state.accountId !== account) return;
+	        const serverKeys = ks.state === 'present' ? ks.record : null;
 
 	        // Make the branch decision explicit in the log so a from-scratch
 	        // restore vs. escrow vs. no-op is unambiguous when reading metro.log.
-	        utils.timestampedLog('[ab] [keys] check — hasLocal=' + hasLocal
-	            + ' selfServerContact=' + (selfServer ? 'yes' : 'no')
-	            + ' serverKeys=' + (serverKeys ? ('yes device="' + (serverKeys.device || '?')
-	                + '" timestamp=' + (serverKeys.timestamp || '?')) : 'no')
+	        utils.timestampedLog('[keys] check — hasLocal=' + hasLocal
+	            + ' storage=' + (ks.state || 'not asked') + (serverKeys ? (' device="' + (serverKeys.device || '?')
+	                + '" timestamp=' + (serverKeys.timestamp || '?')) : '')
 	            + ' hasPassword=' + (!!(this.state.password && this.state.password.trim()))
 	            + ' account=' + account);
 
@@ -52875,18 +53583,24 @@ class Sylk extends Component {
 
 	        if (!hasLocal) {
 	            // New device (or a device that lost its key): no local keypair.
-	            // If our own contact carries an escrowed key, try to restore it
+	            // If the account storage keeps an escrowed key, try to restore it
 	            // by decrypting with the account password and importing it. This
 	            // runs automatically and, on success, supersedes the manual
 	            // import-key modal. There is nothing to escrow until a keypair
 	            // exists locally, so return either way.
 	            if (serverKeys && serverKeys.private_key) {
-	                await this._abRestoreSelfKeys(account, serverKeys);
+	                await this._keyEscrowRestore(account, serverKeys);
+	            } else if (ks.known()) {
+	                // The storage has answered and keeps no escrow. A modal held
+	                // pending that answer is released here, rather than waiting out
+	                // the backstop.
+	                this._releaseHeldKeyModal('the account storage keeps no key escrow (' + ks.state + ')');
 	            } else {
-	                // We have now READ the self contact and there is no escrow on
-	                // it. A modal held pending that answer must be released here,
-	                // rather than waiting out the 15s backstop.
-	                this._releaseHeldKeyModal('own contact carries no key escrow');
+	                // Not asked (no connection yet) or failed: that is not "no
+	                // escrow". The modal stays held; the storage is asked again on
+	                // registration and this check runs again with its answer.
+	                utils.timestampedLog('[keys] the account storage has not said whether it keeps a key escrow ('
+	                    + (ks.state || 'not asked') + '), waiting');
 	            }
 	            return;
 	        }
@@ -52895,7 +53609,7 @@ class Sylk extends Component {
 	        // escrowed". The old short-circuit here was `serverKeys && !force`,
 	        // which meant that once ANY escrow existed it was never replaced
 	        // except by a password change made through this app. Generate a new
-	        // keypair (or import a different one) and the self contact went on
+	        // keypair (or import a different one) and the escrow went on
 	        // advertising the SUPERSEDED key forever: the backup could only ever
 	        // restore a key the account no longer uses, its public_key was wrong
 	        // for anything that reads it, and nothing in the app would ever
@@ -52903,6 +53617,17 @@ class Sylk extends Component {
 	        const _normKey = (k) => String(k || '').replace(/\r/g, '').trim();
 	        const _escrowedPub = _normKey(serverKeys && serverKeys.public_key);
 	        const _escrowIsCurrentKey = !!_escrowedPub && _escrowedPub === _normKey(keys.public);
+
+	        // The escrow keeps ANOTHER key than this device's. It may be the account's
+	        // real key -- this device's one generated before the storage answered, or
+	        // imported from an old device -- and it is that key's only backup: never
+	        // overwrite it unasked (not on a password change either). Which key is
+	        // the account's is decided by _keyReconcile (keyReconcile.js), as Blink
+	        // does; 'Keep this device's key' comes back here with replaceEscrow.
+	        if (serverKeys && _escrowedPub && !_escrowIsCurrentKey && !options.replaceEscrow) {
+	            await this._keyReconcile(account, serverKeys);
+	            return;
+	        }
 	        // A blob this session already failed to decrypt is not a backup,
 	        // whatever key it names — replace it now that we hold a usable one.
 	        const _escrowUnusable = !!this._abRestoreFailedSig;
@@ -52940,20 +53665,28 @@ class Sylk extends Component {
 	                this._abEscrowVerifiedSig = _verifySig;
 	                return;
 	            }
-	            utils.timestampedLog('[ab] [keys] escrowed key is this device\'s key but NO LONGER OPENS'
+	            utils.timestampedLog('[keys] escrowed key is this device\'s key but NO LONGER OPENS'
 	                + ' with the current account password (escrow written ' + (serverKeys.timestamp || '?')
 	                + ' by device="' + (serverKeys.device || '?') + '") — the password must have changed'
 	                + ' outside this app; re-encrypting the escrow with the current password');
 	            // fall through and re-escrow
 	        }
 
-	        utils.timestampedLog('[ab] [keys] escrowing this device key — '
+	        if (!ks.writable()) {
+	            utils.timestampedLog('[keys] cannot escrow this device key — the account storage is '
+	                + (ks.state || 'not asked'));
+	            return;
+	        }
+
+	        utils.timestampedLog('[keys] escrowing this device key — '
 	            + (force ? 'forced re-escrow (password change)'
-	               : !serverKeys ? 'not present on own contact'
+	               : !serverKeys ? 'not present in the account storage'
+	               : options.replaceEscrow && !_escrowIsCurrentKey
+	                 ? 'the user chose to keep this device\'s key over the escrowed one'
+	                   + ' (escrow device="' + (serverKeys.device || '?') + '"'
+	                   + ' written=' + (serverKeys.timestamp || '?') + ')'
 	               : _escrowUnusable ? 'escrowed blob failed to decrypt this session — replacing it'
-	               : 'escrowed key is NOT this device\'s current key'
-	                 + ' (escrow device="' + (serverKeys.device || '?') + '"'
-	                 + ' written=' + (serverKeys.timestamp || '?') + ') — superseded, replacing it'));
+	               : 'the escrow of this device key no longer opens with the account password — re-encrypting it'));
 
 	        // Per-account in-flight guard: don't fire concurrent / repeated writes
 	        // within a session before the server round-trips the new attribute.
@@ -52967,7 +53700,7 @@ class Sylk extends Component {
 	            // rather than escrow an unprotected key.
 	            const password = ((options.password || this.state.password) || '').trim();
 	            if (!password) {
-	                utils.timestampedLog('[ab] [keys] no account password available — skipping key escrow');
+	                utils.timestampedLog('[keys] no account password available — skipping key escrow');
 	                return;
 	            }
 
@@ -52991,13 +53724,13 @@ class Sylk extends Component {
 	            try {
 	                const _rt = await OpenPGP.decryptSymmetric(encryptedPrivate, password);
 	                if (!_rt || _rt.replace(/\r/g, '').trim() !== private_key) {
-	                    utils.timestampedLog('[ab] [keys] escrow SELF-CHECK FAILED — round-trip did not'
+	                    utils.timestampedLog('[keys] escrow SELF-CHECK FAILED — round-trip did not'
 	                        + ' reproduce the private key; NOT uploading (blob=' + encryptedPrivate.length + ' chars)');
 	                    return;
 	                }
-	                utils.timestampedLog('[ab] [keys] escrow self-check ok — blob=' + encryptedPrivate.length + ' chars');
+	                utils.timestampedLog('[keys] escrow self-check ok — blob=' + encryptedPrivate.length + ' chars');
 	            } catch (e) {
-	                utils.timestampedLog('[ab] [keys] escrow SELF-CHECK THREW — NOT uploading: '
+	                utils.timestampedLog('[keys] escrow SELF-CHECK THREW — NOT uploading: '
 	                    + (e && e.message ? e.message : e));
 	                return;
 	            }
@@ -53009,26 +53742,10 @@ class Sylk extends Component {
 	                timestamp: new Date().toISOString(),
 	            };
 
-	            // Stash so _abServerContactPayload -> _abContactAttributes carries it
-	            // (and so later self writes preserve it).
-	            this._abSelfKeysAttr = { acc: account, v: JSON.stringify(keyRecord) };
-
-	            // Need a local self contact to build the payload from.
-	            const accLc = account.toLowerCase();
-	            const selfLocal = (this.state.allContacts || []).find(c => c.uri && c.uri.toLowerCase() === accLc);
-	            if (!selfLocal) {
-	                utils.timestampedLog('[ab] [keys] no local self contact yet — deferring escrow');
-	                return;
-	            }
-
-	            const id = selfServer ? selfServer.id : this._abGenerateServerId();
-	            const payload = this._abServerContactPayload(selfLocal, id);
-	            const label = (selfServer ? 'updateContact' : 'addContact')
-	                + ' (self keys escrow device="' + keyRecord.device + '")';
-	            const ok = await this._abExecWhy('keys', label, cb => (selfServer ? ab.updateContact(payload, cb) : ab.addContact(payload, cb)));
-	            utils.timestampedLog('[ab] [keys] escrow upload ' + (ok ? 'ok' : 'failed')
+	            const ok = (await ks.store(keyRecord, 'escrow written by this device')).ok;
+	            utils.timestampedLog('[keys] escrow upload to the account storage ' + (ok ? 'ok' : 'failed')
 	                + ' — device="' + keyRecord.device + '" timestamp=' + keyRecord.timestamp);
-	            // The self contact now carries a blob we just proved decryptable
+	            // The storage now keeps a blob we just proved decryptable
 	            // with the current password, so any earlier failure verdict is
 	            // obsolete — let a future restore attempt run again.
 	            if (ok) {
@@ -53044,25 +53761,149 @@ class Sylk extends Component {
 	            this._abSelfKeysWriting.delete(account);
 	        }
 	    } catch (e) {
-	        utils.timestampedLog('[ab] [keys] ensure self keys error', e && e.message);
+	        utils.timestampedLog('[keys] escrow check error', e && e.message);
 	    }
 	};
 
-	// Restore the account keypair from the self-contact `keys` escrow. Decrypts
+	// ===== Local key vs. escrowed key (keyReconcile.js) ======================
+	//
+	// Where the local key came from is kept in AsyncStorage ('keyinfo:<account>'),
+	// written whenever a key is installed (savePrivateKey's source): generated,
+	// restored, imported, or kept by the user over an escrow. A key replaced by
+	// an escrowed one is archived ('keyArchive:<account>:<fingerprint>'), never
+	// deleted: it is the only thing that opens the messages encrypted to it.
+
+	async _keyMeta(publicKey) {
+	    try {
+	        const meta = await OpenPGP.getPublicKeyMetadata(publicKey);
+	        return {
+	            fingerprint: keyReconcile.cleanFingerprint(meta && meta.fingerprint),
+	            created: keyReconcile.parseCreationTime(meta && meta.creationTime),
+	        };
+	    } catch (e) {
+	        return {fingerprint: null, created: null};
+	    }
+	}
+
+	async _keyRecordProvenance(account, source, publicKey) {
+	    try {
+	        if (!account || !publicKey) return;
+	        const local = await this._keyMeta(publicKey);
+	        if (!local.fingerprint) return;
+	        const ks = this._keyStoreGet();
+	        const escrow = ks.state === 'present' && ks.record ? await this._keyMeta(ks.record.public_key) : {fingerprint: null};
+	        const record = keyReconcile.provenanceRecord(local.fingerprint, source, ks.state, escrow.fingerprint);
+	        await storage.set('keyinfo:' + account, record);
+	        utils.timestampedLog('[keys] key ' + record.fingerprint.slice(-16) + ' ' + source + ', the account storage '
+	            + (record.escrow_fingerprint ? 'kept key ' + record.escrow_fingerprint.slice(-16)
+	               : record.escrow_known ? 'kept no key' : 'had not answered (' + (ks.state || 'not asked') + ')'));
+	    } catch (e) {
+	        utils.timestampedLog('[keys] cannot record where the key of ' + account + ' came from: ' + (e && e.message));
+	    }
+	}
+
+	async _keyProvenance(account, fingerprint) {
+	    try {
+	        const record = await storage.get('keyinfo:' + account);
+	        return record && record.fingerprint === fingerprint ? record : null;
+	    } catch (e) {
+	        return null;
+	    }
+	}
+
+	async _keyReconcile(account, serverKeys) {
+	    const keys = this.state.keys || {};
+	    if (!keys.public || !keys.private || !serverKeys || !serverKeys.public_key) return;
+	    const local = await this._keyMeta(keys.public);
+	    const escrow = await this._keyMeta(serverKeys.public_key);
+	    if (this.state.accountId !== account) return;
+	    if (!local.fingerprint || !escrow.fingerprint || local.fingerprint === escrow.fingerprint) return;
+	    const pair = account + '#' + local.fingerprint + '#' + escrow.fingerprint;
+	    if (!this._keyReconciled) this._keyReconciled = new Set();
+	    if (this._keyReconciled.has(pair)) return;      // once per pair of keys per run
+	    this._keyReconciled.add(pair);
+
+	    const provenance = await this._keyProvenance(account, local.fingerprint);
+	    const decision = keyReconcile.decide(local, escrow, provenance);
+	    const localId = local.fingerprint.slice(-16);
+	    const escrowId = escrow.fingerprint.slice(-16);
+	    if (!decision.action) {
+	        utils.timestampedLog('[keys] the escrow keeps key ' + escrowId + ', this device uses key ' + localId
+	            + ': ' + decision.reason + ', left as it is');
+	        return;
+	    }
+	    utils.timestampedLog('[keys] the escrow keeps key ' + escrowId + ', this device uses key ' + localId
+	        + ': ' + decision.reason + ' -> ' + decision.action);
+	    if (decision.action === 'adopt') {
+	        await this._keyAdoptEscrowed(account, serverKeys, keys, localId);
+	        return;
+	    }
+
+	    const fmt = (d) => d ? d.toISOString().slice(0, 16).replace('T', ' ') : 'unknown';
+	    const serverPub = this.state.keyStatus && this.state.keyStatus.serverPublicKey;
+	    const server = serverPub ? await this._keyMeta(serverPub) : {fingerprint: null};
+	    const published = server.fingerprint === escrow.fingerprint
+	        ? 'The server publishes the key on the server to your contacts.'
+	        : server.fingerprint === local.fingerprint
+	        ? 'The server publishes the key of this device to your contacts.'
+	        : 'It is not known which key the server publishes to your contacts.';
+	    Alert.alert(
+	        'Two PGP keys',
+	        'The server keeps a backup of another PGP key for ' + account + ' than the one this device uses.\n\n'
+	            + 'Key on the server: ' + escrowId + ', created ' + fmt(escrow.created) + ', saved '
+	            + (serverKeys.timestamp || '?') + ' by ' + (serverKeys.device || '?') + '\n'
+	            + 'Key of this device: ' + localId + ', created ' + fmt(local.created) + '\n\n'
+	            + published + '\n\n'
+	            + 'Messages encrypted to the key that is not used cannot be read. The key not used is kept on this device, not deleted.',
+	        [
+	            {text: 'Use the key on the server', onPress: () => {
+	                utils.timestampedLog('[keys] the user chose the key on the server (' + escrowId + ')');
+	                this._keyAdoptEscrowed(account, serverKeys, keys, localId).catch(() => {});
+	            }},
+	            {text: 'Keep this device\'s key', onPress: async () => {
+	                utils.timestampedLog('[keys] the user kept the key of this device (' + localId
+	                    + '), replacing the backup of key ' + escrowId);
+	                await this._keyRecordProvenance(account, 'kept', keys.public);
+	                this._keyEscrowEnsure(account, {replaceEscrow: true}).catch(() => {});
+	            }},
+	        ],
+	        {cancelable: false});
+	}
+
+	async _keyAdoptEscrowed(account, serverKeys, previousKeys, localId) {
+	    try {
+	        await storage.set('keyArchive:' + account + ':' + localId,
+	            {private: previousKeys.private, public: previousKeys.public, at: new Date().toISOString()});
+	    } catch (e) {
+	        utils.timestampedLog('[keys] cannot archive the key of this device (' + localId + '), not replacing it: '
+	            + (e && e.message));
+	        return false;
+	    }
+	    const restored = await this._keyEscrowRestore(account, serverKeys);
+	    if (restored) {
+	        utils.timestampedLog('[keys] the private key of ' + account + ' was replaced by the one on the server;'
+	            + ' the previous key ' + localId + ' is archived on this device');
+	    } else {
+	        utils.timestampedLog('[keys] the key on the server could not be adopted, this device keeps key ' + localId);
+	    }
+	    return restored;
+	}
+
+	// Restore the account keypair from the escrow in the account storage. Decrypts
 	// the symmetrically-encrypted private key with the ACCOUNT PASSWORD and, on
 	// success, imports the keypair (savePrivateKey) so this device adopts it.
 	// Best-effort: a wrong/empty password or a malformed blob just logs and
 	// returns false, leaving the manual import-key modal as the fallback.
-	async _abRestoreSelfKeys(account, serverKeys) {
+	async _keyEscrowRestore(account, serverKeys) {
 	    try {
 	        if (!serverKeys || !serverKeys.private_key || !serverKeys.public_key) {
-	            this._releaseHeldKeyModal('no usable escrow on own contact');
+	            this._releaseHeldKeyModal('no usable escrow in the account storage');
 	            return false;
 	        }
 
 	        const password = (this.state.password || '').trim();
 	        if (!password) {
-	            utils.timestampedLog('[ab] [keys] escrowed key on own contact but no account password — cannot restore');
+	            utils.timestampedLog('[keys] escrowed key in the account storage but no account password — cannot restore');
 	            this._releaseHeldKeyModal('no account password to open the escrow');
 	            return false;
 	        }
@@ -53073,7 +53914,7 @@ class Sylk extends Component {
 	        if (this._abSelfKeysRestoring.has(account)) return false;
 	        this._abSelfKeysRestoring.add(account);
 
-	        // Don't re-attempt an identical (blob, password) pair. _abEnsureSelfKeys
+	        // Don't re-attempt an identical (blob, password) pair. _keyEscrowEnsure
 	        // runs on EVERY addressbook load, so one bad escrow produced a burst of
 	        // identical failures per sign-in (3 in one second in the 2026-08-23
 	        // report). Keyed on the blob tail + password length so a re-escrow from
@@ -53096,7 +53937,7 @@ class Sylk extends Component {
 	        }
 
 	        try {
-	            utils.timestampedLog('[ab] [keys] restoring escrowed key from own contact'
+	            utils.timestampedLog('[keys] restoring escrowed key from the account storage'
 	                + ' — device="' + (serverKeys.device || '?') + '"'
 	                + ' timestamp=' + (serverKeys.timestamp || '?')
 	                + ' blob=' + String(serverKeys.private_key).length + ' chars');
@@ -53115,7 +53956,7 @@ class Sylk extends Component {
 	                // permanently stale blob that fails exactly like a corrupt one.
 	                // Report what we actually know and let the reader decide.
 	                const _armorOk = String(serverKeys.private_key).indexOf('BEGIN PGP MESSAGE') > -1;
-	                utils.timestampedLog('[ab] [keys] restore failed — escrowed key would not decrypt.'
+	                utils.timestampedLog('[keys] restore failed — escrowed key would not decrypt.'
 	                    + ' escrow: device="' + (serverKeys.device || '?') + '"'
 	                    + ' written=' + (serverKeys.timestamp || '?')
 	                    + ' blob=' + String(serverKeys.private_key).length + ' chars'
@@ -53129,12 +53970,12 @@ class Sylk extends Component {
 	            const private_key = (decrypted || '').replace(/\r/g, '').trim();
 	            const public_key = (serverKeys.public_key || '').replace(/\r/g, '').trim();
 	            if (!private_key || private_key.indexOf('BEGIN PGP PRIVATE KEY') < 0) {
-	                utils.timestampedLog('[ab] [keys] restore failed — decrypted blob is not a PGP private key');
+	                utils.timestampedLog('[keys] restore failed — decrypted blob is not a PGP private key');
 	                this._releaseHeldKeyModal('escrow did not contain a private key');
 	                return false;
 	            }
 	            if (!public_key || public_key.indexOf('BEGIN PGP PUBLIC KEY') < 0) {
-	                utils.timestampedLog('[ab] [keys] restore failed — escrow missing a valid public key');
+	                utils.timestampedLog('[keys] restore failed — escrow missing a valid public key');
 	                this._releaseHeldKeyModal('escrow missing a valid public key');
 	                return false;
 	            }
@@ -53142,15 +53983,15 @@ class Sylk extends Component {
 	            // Adopt as this device's keypair: writes SQL, fans the public key
 	            // out to existing contacts, retries the deferred first sync, closes
 	            // the import modal and clears keyDifferentOnServer.
-	            await this.savePrivateKey({ private: private_key, public: public_key });
-	            utils.timestampedLog('[ab] [keys] restored and imported keypair from own contact escrow'
+	            await this.savePrivateKey({ private: private_key, public: public_key }, 'restored');
+	            utils.timestampedLog('[keys] restored and imported keypair from the account storage escrow'
 	                + ' (device="' + (serverKeys.device || '?') + '")');
 	            return true;
 	        } finally {
 	            this._abSelfKeysRestoring.delete(account);
 	        }
 	    } catch (e) {
-	        utils.timestampedLog('[ab] [keys] restore self keys error', e && e.message);
+	        utils.timestampedLog('[keys] restore escrow error', e && e.message);
 	        this._releaseHeldKeyModal('restore threw: ' + (e && e.message));
 	        return false;
 	    }
@@ -53212,8 +54053,9 @@ class Sylk extends Component {
 	// dialog/presence blocks, and synced attributes.
 	_abServerContactPayload = (c, id) => {
 	    const primary = this._abLocalToServerUri(c.uri);
+	    // never an address on one network only (a Bonjour neighbour, a LAN host)
 	    const uniq = [...new Set([c.uri, ...(Array.isArray(c.uris) ? c.uris : [])]
-	        .filter(Boolean).map(u => this._abLocalToServerUri(u)))];
+	        .filter(u => u && !this._abIsLanAddress(u)).map(u => this._abLocalToServerUri(u)))];
 	    // Server URI type: 'tel' for a phone number, 'sip' otherwise.
 	    const _abUriType = (u) => this._abRules.uriType(u);
 	    // The server contact this payload replaces, if there is one: its
@@ -53259,6 +54101,8 @@ class Sylk extends Component {
 	};
 
 	async _abPutLocalContactToServer(c) {
+	    // a Bonjour neighbour or a LAN host is never put in the shared addressbook
+	    if (this._abIsLanAddress(c && c.uri)) return false;
 	    const ab = this.state.connection.addressbook;
 	    const id = this._abGenerateServerId();
 	    const primary = this._abLocalToServerUri(c.uri);
@@ -53594,6 +54438,7 @@ class Sylk extends Component {
 	            await this._abExec('deleteGroup ' + g.id + ' (' + g.name + ')', cb => ab.deleteGroup(g.id, cb));
 	            continue;
 	        }
+	        if (this._abIsForeignGroup(g)) continue;   // Blink's Deleted: left as the server has it
 	        const canon = this._abCapitalizeGroup(g.name);
 	        // The gateway expects full contact objects in group.contacts (needs a name), not bare {id}.
 	        const members = (Array.isArray(g.contacts) ? g.contacts : []).filter(m => m && m.id);
@@ -53646,6 +54491,7 @@ class Sylk extends Component {
 	            const tag = (t || '').trim();
 	            if (!tag || this._abNonGroupTags.has(tag.toLowerCase())) return;
 	            if (this._abIsPurgeTag(tag)) return;
+	            if (this._abIsForeignTag(tag)) return;     // never creates or fills Blink's Deleted
 	            if (!this._abContactQualifiesForTag(c, tag)) return;
 	            (localByTag[tag] = localByTag[tag] || []).push(c);
 	        });
@@ -53855,14 +54701,15 @@ class Sylk extends Component {
 	        this.applySelfContactFromServer();
 	        // Migration only runs against authoritative (freshly fetched) data, never a cache.
 	        if (this._abAuthoritativeDataAccount === this.state.accountId) {
-	            // Escrow the account key onto the self contact. Runs on EVERY
-	            // authoritative load (not only at migration time). Awaited in
-	            // sequence (not fired in parallel) so these self-contact writes
-	            // never race the group/contact sync above for the document lock.
+	            try { await this._abApplyDeletedGroup(); }
+	            catch (e) { utils.timestampedLog('[trash] applying Deleted from the server failed: ' + (e && e.message)); }
+	            if (_stale()) { utils.timestampedLog('[ab] reconcile aborted — account changed mid-pass'); return; }
+	            // Check the key escrow in the account storage. Runs on EVERY
+	            // authoritative load (not only at migration time).
 	            const _escrowAcc = this.state.accountId;
 	            try { await this._abMigrateOnce(source); } catch (e) { /* keys still escrowed below */ }
 	            if (_stale()) { utils.timestampedLog('[ab] key escrow skipped — account changed mid-pass'); return; }
-	            await this._abEnsureSelfKeys(_escrowAcc);
+	            await this._keyEscrowEnsure(_escrowAcc);
 	            _appliedAuthoritative = true;
 	        }
 	    } catch (e) {
@@ -53908,7 +54755,295 @@ class Sylk extends Component {
 
 	// _abServerDataAccount: account with ANY server data (cache or fresh), gates sync-status
 	// + self reconcile. _abAuthoritativeDataAccount: account with a fresh fetch, also needed for migration.
+	// When ab.groups was last fetched from the server (dataLoaded / dataUpdated; a
+	// cache loaded from the device is not a fetch). A group write computed from an
+	// older copy first fetches again (_abEnsureFreshGroups). Going to the
+	// background or losing the connection makes the copy stale at once: another
+	// device may change the groups while this one sleeps, and the notify that
+	// would tell us can be lost.
+	_abGroupsFreshAt = 0;
+	_abGroupsStaleWhy = null;
+	abGroupsMaxAge = 60 * 1000;
+
+	_abMarkGroupsStale = (why) => {
+	    if (!this._abGroupsFreshAt) return;
+	    this._abGroupsFreshAt = 0;
+	    this._abGroupsStaleWhy = why;
+	    utils.timestampedLog('[ab] [group] cached groups marked stale: ' + why);
+	};
+
+	_abEnsureFreshGroups = (ab, why) => new Promise((resolve) => {
+	    const age = Date.now() - (this._abGroupsFreshAt || 0);
+	    if (this._abGroupsFreshAt && age < this.abGroupsMaxAge) { resolve(true); return; }
+	    if (!ab || typeof ab.refresh !== 'function') { resolve(false); return; }
+	    utils.timestampedLog('[ab] [group] cached groups ' + (this._abGroupsFreshAt ? Math.round(age / 1000) + 's old'
+	        : (this._abGroupsStaleWhy ? 'stale (' + this._abGroupsStaleWhy + ')' : 'never fetched this session'))
+	        + ' — fetching before ' + why);
+	    let settled = false;
+	    const finish = (ok) => { if (settled) return; settled = true; resolve(ok); };
+	    const timer = setTimeout(() => finish(false), 15000);
+	    try {
+	        ab.refresh(() => { clearTimeout(timer); this._abGroupsFreshAt = Date.now(); finish(true); });
+	    } catch (e) {
+	        clearTimeout(timer);
+	        utils.timestampedLog('[ab] [group] fetch before ' + why + ' failed: ' + (e && e.message ? e.message : e));
+	        finish(false);
+	    }
+	});
+
+	// Blink's Deleted group ('_deleted') is the deleted state all devices share.
+	// A contact that enters it on the server goes into this app's Deleted folder,
+	// one that leaves it (restored on another device) comes back out. Only the
+	// changes act, remembered per contact in localProperties.serverDeleted: a
+	// contact brought back here by new activity while still in the group stays.
+	// Local only: nothing is written to the server here.
+	// One device-local flag of a contact (localProperties), saved alone.
+	_abSetLocalFlag = async (c, name, on) => {
+	    const lp = {...(c.localProperties || {})};
+	    if (on) lp[name] = true; else delete lp[name];
+	    c.localProperties = lp;
+	    // the copy in the contact list too, when the caller holds another object
+	    const listed = (this.state.allContacts || []).find(x => x && x.id === c.id);
+	    if (listed && listed !== c) listed.localProperties = lp;
+	    await this.ExecuteQuery('UPDATE contacts SET local_properties = ? WHERE account = ? AND contact_id = ?',
+	        [JSON.stringify(lp), this.state.accountId, c.id]);
+	};
+
+	// Put contacts deleted here into Blink's Deleted group ('_deleted') and take
+	// them out of every other server group (empty groups are kept), as Blink
+	// does: a deleted contact is in Deleted only. From a fresh copy of the
+	// groups. A contact that is not in the Deleted folder any more is dropped
+	// from the pending ones; one not on the server has nothing to say there.
+	_abPushDeletes = async (contacts, why) => {
+	    const ab = this.state.connection && this.state.connection.addressbook;
+	    if (!ab) return false;
+	    const pending = (contacts || []).filter(c => c && c.id && c.localProperties && c.localProperties.serverDeletePending);
+	    if (!pending.length) return true;
+	    if (!(await this._abEnsureFreshGroups(ab, 'writing Deleted (' + why + ')'))) {
+	        utils.timestampedLog('[trash] Deleted on the server not written (' + why + '): the addressbook could not be fetched first; kept pending');
+	        return false;
+	    }
+	    const byId = new Map((ab.contacts || []).filter(x => x && x.id).map(x => [x.id, x]));
+	    const going = [];       // {c, rid}
+	    for (const c of pending) {
+	        if (!c.deletedTimestamp) {        // restored here before it was sent
+	            await this._abSetLocalFlag(c, 'serverDeletePending', false);
+	            continue;
+	        }
+	        let sc = (c.remote_id && byId.get(c.remote_id)) || null;
+	        if (!sc) { const f = this._abFindServerContactByUri(c); sc = (f && f.id) ? f : null; }
+	        if (!sc) {
+	            await this._abSetLocalFlag(c, 'serverDeletePending', false);
+	            utils.timestampedLog('[trash] ' + this._abNormalizeUri(c.uri) + ' is not on the server: deleted here only');
+	            continue;
+	        }
+	        going.push({c, rid: sc.id});
+	    }
+	    if (!going.length) return true;
+	    const rids = new Set(going.map(x => x.rid));
+	    const groups = ab.groups || [];
+	    const delGroup = groups.find(g => this._abIsForeignGroup(g));
+	    const members = (delGroup && Array.isArray(delGroup.contacts) ? delGroup.contacts : []).filter(m => m && m.id);
+	    const present = new Set(members.map(m => m.id));
+	    const adding = going.filter(x => !present.has(x.rid)).map(x => this._abServerContactPayload(x.c, x.rid)).filter(Boolean);
+	    const names = going.map(x => this._abNormalizeUri(x.c.uri)).join(', ');
+	    let ok = true;
+	    if (adding.length) {
+	        ok = delGroup
+	            ? await this._abExecWhy('delete', 'updateGroup Deleted (+' + adding.length + ')',
+	                cb => ab.updateGroup({ id: delGroup.id, name: this._abCapitalizeGroup(delGroup.name),
+	                    attributes: delGroup.attributes || {}, contacts: [...members, ...adding] }, cb), { kind: 'group', id: delGroup.id })
+	            : await this._abExecWhy('delete', 'addGroup Deleted (_deleted)',
+	                cb => ab.addGroup({ id: '_deleted', name: 'Deleted', attributes: {}, contacts: adding }, cb), { kind: 'group', id: '_deleted' });
+	    }
+	    if (!ok) {
+	        utils.timestampedLog('[trash] Deleted on the server not written (' + why + ') for ' + names + '; kept pending');
+	        return false;
+	    }
+	    const left = [];
+	    for (const g of groups) {
+	        if (!g || g.id == null || this._abIsForeignGroup(g) || this._abIsPurgeGroup(g.name)) continue;
+	        const gm = (Array.isArray(g.contacts) ? g.contacts : []).filter(m => m && m.id);
+	        const remaining = gm.filter(m => !rids.has(m.id));
+	        if (remaining.length === gm.length) continue;
+	        await this._abExecWhy('delete', 'updateGroup ' + g.name + ' (-' + (gm.length - remaining.length) + ', deleted)',
+	            cb => ab.updateGroup({ id: g.id, name: this._abCapitalizeGroup(g.name), attributes: g.attributes || {}, contacts: remaining }, cb),
+	            { kind: 'group', id: g.id });
+	        left.push(this._abCapitalizeGroup(g.name));
+	    }
+	    for (const x of going) {
+	        await this._abSetLocalFlag(x.c, 'serverDeletePending', false);
+	        await this._abSetLocalFlag(x.c, 'serverDeleted', true);
+	        this._auditContactEvent('SERVER-DELETED-GROUP', x.c, why);
+	    }
+	    utils.timestampedLog('[trash] moved to Deleted on the server (' + why + '): ' + names
+	        + (left.length ? ' (out of ' + left.join(', ') + ')' : ''));
+	    return true;
+	};
+
+	// Take contacts restored here out of Blink's Deleted group, so every device
+	// shows them back; their groups are written from their tags (replicateGroup).
+	// Pending until written: until then the reconcile must not read their
+	// membership of Deleted as a delete made elsewhere.
+	_abLeaveDeleted = async (contacts, why) => {
+	    const list = (contacts || []).filter(c => c && c.id);
+	    for (const c of list) {
+	        try {
+	            await this._abSetLocalFlag(c, 'serverDeletePending', false);
+	            await this._abSetLocalFlag(c, 'serverRestorePending', true);
+	        } catch (e) { /* the push below still runs */ }
+	    }
+	    try { return await this._abPushRestores(list, why); }
+	    catch (e) {
+	        utils.timestampedLog('[trash] restore not written to the server (' + why + '): ' + (e && e.message));
+	        return false;
+	    }
+	};
+
+	_abPushRestores = async (contacts, why) => {
+	    const ab = this.state.connection && this.state.connection.addressbook;
+	    if (!ab) return false;
+	    const pending = (contacts || []).filter(c => c && c.id && c.localProperties && c.localProperties.serverRestorePending);
+	    if (!pending.length) return true;
+	    if (!(await this._abEnsureFreshGroups(ab, 'leaving Deleted (' + why + ')'))) {
+	        utils.timestampedLog('[trash] restore not written to the server (' + why + '): the addressbook could not be fetched first; kept pending');
+	        return false;
+	    }
+	    const byId = new Map((ab.contacts || []).filter(x => x && x.id).map(x => [x.id, x]));
+	    const back = [];        // {c, rid}
+	    for (const c of pending) {
+	        if (c.deletedTimestamp || c.deleted) {      // deleted again before it was sent
+	            await this._abSetLocalFlag(c, 'serverRestorePending', false);
+	            continue;
+	        }
+	        let sc = (c.remote_id && byId.get(c.remote_id)) || null;
+	        if (!sc) { const f = this._abFindServerContactByUri(c); sc = (f && f.id) ? f : null; }
+	        back.push({c, rid: sc ? sc.id : null});
+	    }
+	    const delGroup = (ab.groups || []).find(g => this._abIsForeignGroup(g));
+	    const members = (delGroup && Array.isArray(delGroup.contacts) ? delGroup.contacts : []).filter(m => m && m.id);
+	    const rids = new Set(back.map(x => x.rid).filter(Boolean));
+	    const remaining = members.filter(m => !rids.has(m.id));
+	    if (delGroup && remaining.length !== members.length) {
+	        const ok = await this._abExecWhy('restore', 'updateGroup Deleted (-' + (members.length - remaining.length) + ', restored)',
+	            cb => ab.updateGroup({ id: delGroup.id, name: this._abCapitalizeGroup(delGroup.name),
+	                attributes: delGroup.attributes || {}, contacts: remaining }, cb), { kind: 'group', id: delGroup.id });
+	        if (!ok) {
+	            utils.timestampedLog('[trash] restore not written to the server (' + why + ') for '
+	                + back.map(x => this._abNormalizeUri(x.c.uri)).join(', ') + '; kept pending');
+	            return false;
+	        }
+	    }
+	    for (const x of back) {
+	        await this._abSetLocalFlag(x.c, 'serverRestorePending', false);
+	        await this._abSetLocalFlag(x.c, 'serverDeleted', false);
+	    }
+	    if (back.length) {
+	        utils.timestampedLog('[trash] out of Deleted on the server (' + why + '): '
+	            + back.map(x => this._abNormalizeUri(x.c.uri) + (x.rid && rids.has(x.rid) ? '' : ' (was not in it)')).join(', '));
+	    }
+	    // back into the groups of its tags (fresh copy: the write above made one stale)
+	    for (const x of back) {
+	        try { await this.replicateGroup(x.c); } catch (e) { /* the reconcile files it later */ }
+	    }
+	    return true;
+	};
+
+	_abApplyDeletedGroup = async () => {
+	    const ab = this.state.connection && this.state.connection.addressbook;
+	    const account = this.state.accountId;
+	    if (!ab || !account) return;
+	    const groups = ab.groups || [];
+	    if (!groups.length) return;      // no groups in this copy: nothing to tell
+	    const byId = new Map((ab.contacts || []).filter(s => s && s.id).map(s => [s.id, s]));
+	    const delGroup = groups.find(g => this._abIsForeignGroup(g));
+	    const delIds = new Set(((delGroup && Array.isArray(delGroup.contacts)) ? delGroup.contacts : [])
+	        .map(m => m && m.id).filter(Boolean));
+	    const own = account.toLowerCase();
+	    const contacts = (this.state.allContacts || []).filter(c =>
+	        c && c.id && !c.deleted && c.uri && c.uri.toLowerCase() !== own);
+	    // Deletes made here and not on the server yet go first; the copy of the
+	    // groups below is the one they were written from, so leave the rest to
+	    // the next pass (their write brings a fresh copy).
+	    const pendingDeletes = contacts.filter(c => c.localProperties && c.localProperties.serverDeletePending);
+	    const pendingRestores = contacts.filter(c => c.localProperties && c.localProperties.serverRestorePending);
+	    if (pendingDeletes.length || pendingRestores.length) {
+	        if (pendingDeletes.length) await this._abPushDeletes(pendingDeletes, 'pending');
+	        if (pendingRestores.length) await this._abPushRestores(pendingRestores, 'pending');
+	        return;
+	    }
+	    const entered = [], left = [];
+	    for (const c of contacts) {
+	        let sc = (c.remote_id && byId.get(c.remote_id)) || null;
+	        if (!sc) { const f = this._abFindServerContactByUri(c); sc = (f && f.id) ? f : null; }
+	        if (!sc) continue;      // not on the server: a delete for good comes as a conversation removal
+	        const inDeleted = delIds.has(sc.id);
+	        const flagged = !!(c.localProperties && c.localProperties.serverDeleted);
+	        if (inDeleted && !flagged) entered.push(c);
+	        else if (!inDeleted && flagged) left.push(c);
+	    }
+	    if (!entered.length && !left.length) return;
+
+	    const setFlag = (c, on) => this._abSetLocalFlag(c, 'serverDeleted', on);
+	    // An address another (not deleted) contact lists keeps its conversation.
+	    const going = new Set(entered.map(c => c.id));
+	    const claimed = new Set();
+	    contacts.forEach(c => {
+	        if (going.has(c.id) || c.deletedTimestamp) return;
+	        (this.getAllContactUris(c) || [c.uri]).forEach(u => u && claimed.add(u.toLowerCase()));
+	    });
+	    const ts = new Date().toISOString();
+	    const changed = new Map();
+	    for (const c of entered) {
+	        try {
+	            await setFlag(c, true);
+	            if (c.deletedTimestamp) continue;        // already in the Deleted folder here
+	            await this.ExecuteQuery('UPDATE contacts SET deleted_timestamp = ? WHERE account = ? AND contact_id = ?',
+	                [ts, account, c.id]);
+	            const hidden = [];
+	            for (const u of (this.getAllContactUris(c) || [c.uri]).filter(Boolean)) {
+	                if (claimed.has(u.toLowerCase())) continue;
+	                await this._setMessagesDeletedForUri(u, 1);
+	                hidden.push(u);
+	            }
+	            changed.set(c.id, {deletedTimestamp: ts});
+	            utils.timestampedLog('[trash] ' + this._abNormalizeUri(c.uri)
+	                + ' is in Deleted on the server: moved to the Deleted folder, conversations hidden: ' + (hidden.join(', ') || 'none'));
+	            this._auditContactEvent('SOFT-DELETE', c, 'server-deleted-group');
+	        } catch (e) {
+	            utils.timestampedLog('[trash] following Deleted on the server failed for ' + this._abNormalizeUri(c.uri) + ': ' + (e && e.message));
+	        }
+	    }
+	    for (const c of left) {
+	        try {
+	            await setFlag(c, false);
+	            if (!c.deletedTimestamp) continue;       // not in the Deleted folder here
+	            await this.ExecuteQuery('UPDATE contacts SET deleted_timestamp = NULL, storage_purged = NULL WHERE account = ? AND contact_id = ?',
+	                [account, c.id]);
+	            for (const u of (this.getAllContactUris(c) || [c.uri]).filter(Boolean)) {
+	                await this._setMessagesDeletedForUri(u, 0);
+	            }
+	            changed.set(c.id, {deletedTimestamp: null, storagePurged: null});
+	            utils.timestampedLog('[trash] ' + this._abNormalizeUri(c.uri)
+	                + ' left Deleted on the server (restored on another device): back from the Deleted folder');
+	            this._auditContactEvent('REVIVE', c, 'server-deleted-group');
+	        } catch (e) {
+	            utils.timestampedLog('[trash] following a restore on the server failed for ' + this._abNormalizeUri(c.uri) + ': ' + (e && e.message));
+	        }
+	    }
+	    utils.timestampedLog('[trash] Deleted on the server: ' + entered.length + ' entered, ' + left.length
+	        + ' left, ' + changed.size + ' moved here');
+	    if (!changed.size) return;
+	    this.setState(prev => ({
+	        allContacts: (prev.allContacts || []).map(x => (x && changed.has(x.id)) ? {...x, ...changed.get(x.id)} : x),
+	        selectedContact: (prev.selectedContact && changed.has(prev.selectedContact.id)
+	            && changed.get(prev.selectedContact.id).deletedTimestamp) ? null : prev.selectedContact,
+	    }));
+	    try { this._syncContactMessagesToLegacy(); } catch (e) { /* render store refreshes on the next load */ }
+	};
+
 	_abOnDataLoaded = () => {
+	    this._abGroupsFreshAt = Date.now();
 	    const a = this.state.accountId;
 	    const ab = this.state.connection && this.state.connection.addressbook;
 	    utils.timestampedLog('[ab] [lifecycle] snapshot FETCHED for ' + a + ' (authoritative): '
@@ -53918,7 +55053,7 @@ class Sylk extends Component {
 	    this._abServerDataAccount = a; this._abAuthoritativeDataAccount = a; this._abLogPendingPut(a); this._abDumpHistory(); this._abLogOrigins(a); this._abMaybeRun('dataLoaded');
 	};
 	_abOnDataCacheLoaded = () => { this._abServerDataAccount = this.state.accountId; utils.timestampedLog('[ab] [get] cache loaded'); this._abMaybeRun('dataCacheLoaded'); };
-	_abOnDataUpdated = () => { const a = this.state.accountId; this._abServerDataAccount = a; this._abAuthoritativeDataAccount = a; this._abLogOrigins(a); this._abMaybeRun('dataUpdated'); };
+	_abOnDataUpdated = () => { this._abGroupsFreshAt = Date.now(); const a = this.state.accountId; this._abServerDataAccount = a; this._abAuthoritativeDataAccount = a; this._abLogOrigins(a); this._abMaybeRun('dataUpdated'); };
 	_abOnDataDeleted = (event) => this._abApplyServerDelete(event);
 
     newContact(uri, name=null, data={}) {
@@ -54846,6 +55981,24 @@ class Sylk extends Component {
     // A contact in the Deleted folder or the Graveyard never goes to the
     // server (neither the contact nor its group membership); reviving one
     // clears these flags, and the SQL row, before it is replicated.
+    async _abUpdateDeletedContact(contact) {
+        try {
+            const ab = this.state.connection && this.state.connection.addressbook;
+            if (!ab || !contact || !contact.uri) return;
+            let sc = (contact.remote_id && (ab.contacts || []).find(x => x && x.id === contact.remote_id)) || null;
+            if (!sc) { const f = this._abFindServerContactByUri(contact); sc = (f && f.id) ? f : null; }
+            if (!sc) {
+                utils.timestampedLog('[ab] [put] ' + this._abNormalizeUri(contact.uri) + ' is deleted and not on the server: edited here only');
+                return;
+            }
+            const payload = this._abServerContactPayload(contact, sc.id);
+            await this._abExec('updateContact ' + this._abLocalToServerUri(contact.uri) + ' (in Deleted)',
+                cb => ab.updateContact(payload, cb), { kind: 'contact', id: sc.id });
+        } catch (e) {
+            utils.timestampedLog('[ab] [put] update of deleted ' + this._abNormalizeUri(contact && contact.uri) + ' failed: ' + (e && e.message));
+        }
+    }
+
     async _abIsDeletedContact(contact) {
         if (!contact) return false;
         if (contact.deleted || contact.deletedTimestamp || contact.storagePurged
@@ -54863,6 +56016,7 @@ class Sylk extends Component {
 			const ab = this.state.connection && this.state.connection.addressbook;
 			if (!ab || !contact || !contact.uri) return;
 			if (this._abIsIpDomain(contact.uri)) return; // never put IP junk
+			if (this._abIsLanAddress(contact.uri)) return; // nor a Bonjour or LAN address
 			if (await this._abIsDeletedContact(contact)) return;
 			const primary = this._abLocalToServerUri(contact.uri);
 			utils.timestampedLog('[ab] [put] replicate ' + this._abNormalizeUri(contact.uri)
@@ -54906,11 +56060,28 @@ class Sylk extends Component {
     // its current group-tags (+ Conference for conference URIs): add it to
     // groups it should be in (creating the group if needed) and remove it from
     // groups it should no longer be in. Membership is sent as [{id}].
-    async replicateGroup(contact) {
+    //
+    // options.only: the group names (lowercased) this action is about. A change
+    // of one group (a missed call cleared) must not touch the others: they are
+    // read from the library's cached addressbook, which may be old, and every
+    // write here replaces a group's whole member list -- a stale cache would
+    // put back members that other devices have since removed (contacts
+    // restored from Deleted put back into it, for one).
+    async replicateGroup(contact, options = {}) {
+		const only = Array.isArray(options.only) ? new Set(options.only.map(n => String(n).toLowerCase())) : null;
 		try {
 			const ab = this.state.connection && this.state.connection.addressbook;
 			if (!ab || !contact || !contact.remote_id) return; // needs server id first
+			if (contact.deletedTimestamp) return;              // in the Deleted folder: in Deleted only
 			const rid = contact.remote_id;
+			// Every write below replaces a group's whole member list, computed from
+			// ab.groups: from a fresh copy only, else members other devices removed
+			// meanwhile would be put back (or added ones dropped).
+			if (!(await this._abEnsureFreshGroups(ab, 'the group update of ' + this._abNormalizeUri(contact.uri)))) {
+				utils.timestampedLog('[ab] [group] groups of ' + this._abNormalizeUri(contact.uri)
+					+ ' not written: the addressbook could not be fetched first');
+				return;
+			}
 
 			// Desired group names (lowercased) for this contact.
 			const desired = new Set();
@@ -54918,6 +56089,7 @@ class Sylk extends Component {
 				const tag = (t || '').trim();
 				if (!tag || this._abNonGroupTags.has(tag.toLowerCase())) return;
 				if (this._abIsPurgeTag(tag)) return;
+				if (this._abIsForeignTag(tag)) return;
 				if (!this._abContactQualifiesForTag(contact, tag)) return;
 				desired.add(this._abTagToGroupName(tag).toLowerCase());
 			});
@@ -54935,6 +56107,7 @@ class Sylk extends Component {
 
 			// Add to desired groups (create if missing, append if not a member).
 			for (const dname of desired) {
+				if (only && !only.has(dname)) continue;
 				const canon = this._abCapitalizeGroup(dname);
 				const g = byName[dname];
 				if (!g) {
@@ -54951,6 +56124,8 @@ class Sylk extends Component {
 			// the group with no members, delete the group entirely.
 			for (const g of groups) {
 				const gname = this._abGroupKey(g);
+				if (only && !only.has(gname)) continue;
+				if (this._abIsForeignGroup(g)) continue;
 				const members = (Array.isArray(g.contacts) ? g.contacts : []).filter(m => m && m.id);
 				if (members.some(m => m.id === rid) && !desired.has(gname) && !this._abIsPurgeGroup(g.name)) {
 					const remaining = members.filter(m => m.id !== rid);
@@ -54979,6 +56154,12 @@ class Sylk extends Component {
 		const account = this.state.accountId;
 		// Detect a transport/connection-level failure during replication via _abFailCount
 		// (only this contact's ops run here). XCAP failures arrive via dataUpdateFailed.
+		// In the Deleted folder: an edit updates the server copy (still there, in
+		// Deleted) and nothing else -- no add, no groups.
+		if (contact && contact.deletedTimestamp && !contact.deleted) {
+			await this._abUpdateDeletedContact(contact);
+			return;
+		}
 		if (await this._abIsDeletedContact(contact)) return;
 		const _before = this._abFailCount || 0;
 		await this.replicateContact(contact);
@@ -55149,6 +56330,14 @@ class Sylk extends Component {
         }
 
         contact.tags = [... new Set(contact.tags)];
+
+        // A conference room is never in Messages (the rule of every client): it
+        // is in Conference. Every writer of the tag (live and journalled
+        // messages, chat contacts, recordings, backup import) saves through
+        // here, so it is refused in one place.
+        if (utils.isConferenceUri(contact.uri, this.state.defaultConferenceDomain)) {
+            contact.tags = contact.tags.filter(t => t !== 'messages' && t !== 'chat');
+        }
 
         if (contact.direction === 'received'){
             contact.direction = 'incoming';
@@ -57928,6 +59117,7 @@ return (
                { !this.state.fullScreen ?
                 <NavigationBar
                     ref = {this.navigationBarRef}
+                    editContactRequest = {this.state.editContactRequest}
                     notificationCenter = {this.notificationCenter}
                     /* Actionless system message mirrored up from
                        NotificationCenter — shown on the navbar's 2nd
@@ -58226,6 +59416,8 @@ return (
                     showRestoreKeyModalFunc = {this.showRestoreKeyModal}
                     generateKeysFunc={() => this.generateKeys(true)}
                     refetchMessages = {this.refetchMessages}
+                    loadFreeSpaceInventory = {this.loadFreeSpaceInventory}
+                    freeUpSpace = {this.freeUpSpace}
                     blockedUris = {this.state.blockedUris}
                     myuuid={this.state.myuuid}
                     filteredMessageIds = {this.state.filteredMessageIds}
@@ -58353,6 +59545,8 @@ return (
                     isLandscape = {this.state.orientation === 'landscape'}
                     serverSettingsUrl = {this.state.serverSettingsUrl}
                     publicUrl = {this.state.publicUrl}
+                    temporaryCallLinks = {this.state.temporaryCallLinks}
+                    callLinks = {this.callLinks}
 					insets = {this._insets}
 					call = {this.state.currentCall || this.state.incomingCall}
 					/* Local media stream passed through so the NavBar
@@ -58517,6 +59711,14 @@ return (
                     (which reads the engine via useContext) needs this wrapper. */}
                 <LocationSharingContext.Provider value={this._locationEngine}>
                 <ReadyBox
+                    /* Audio conference connecting behind this pane: the
+                       call buttons give way to a Cancel button. */
+                    conferenceConnecting = {this.currentRoute === '/conference' && !!this.state.audioConfConnecting}
+                    cancelConnectingConference = {() => {
+                        if (typeof this._cancelConnectingConference === 'function') {
+                            this._cancelConnectingConference();
+                        }
+                    }}
                     account = {this.state.account}
                     password = {this.state.password}
                     /* PSTN dialing rules (server replacePlus merged with
@@ -58535,6 +59737,8 @@ return (
                     ejectContacts = {this.ejectContacts}
                     restoreGraveyardContacts = {this.restoreGraveyardContacts}
                     contactHasStoredMessages = {this.contactHasStoredMessages}
+                    deletedContactsMessageCount = {this.deletedContactsMessageCount}
+                    editDeletedContact = {this.editDeletedContact}
                     onContactsFilterChange = {(f) => this.setState({activeContactsFilter: f})}
                     /* ReadyBox owns the decision about which session
                        buttons are on screen (showButtonsBar + the
@@ -59350,8 +60554,30 @@ return (
 
         let previousParticipants = Array.from(_previousParticipants);
 
+        // Audio conference still connecting: keep the message pane (the
+        // /ready view) on screen. Conference stays mounted on top under a
+        // stable key — it drives the join — but renders nothing until the
+        // call is established. Video keeps the LocalMedia preview.
+        // Reported by Conference itself (setAudioConferenceConnecting), so
+        // the message pane goes away exactly when the conference screen
+        // is ready.
+        const _audioConfConnecting = !!this.state.audioConfConnecting;
+
         return (
+            <View style={{flex: 1}}>
+            {_audioConfConnecting ? (
+                <View key="ready-under-conference" style={StyleSheet.absoluteFill}>
+                    {this.ready()}
+                </View>
+            ) : null}
             <Conference
+                key="conference"
+                setAudioConferenceConnecting = {(connecting, cancel) => {
+                    this._cancelConnectingConference = cancel || null;
+                    if (!!this.state.audioConfConnecting !== !!connecting) {
+                        this.setState({audioConfConnecting: !!connecting});
+                    }
+                }}
                 notificationCenter = {this.notificationCenter}
                 localMedia = {this.state.localMedia}
                 account = {this.state.account}
@@ -59437,6 +60663,7 @@ return (
 				   has the prop ready for ConferenceBox too. */
 				ensurePstnCallerIdCaptured = {this.ensurePstnCallerIdCaptured}
             />
+            </View>
         )
     }
 
@@ -59652,6 +60879,9 @@ return (
 
         // Contact avatars belong to the account we are leaving.
         avatarStore.reset();
+        // So does the key escrow in the account storage.
+        if (this._keyStore) this._keyStore.setAccount(null);
+        this._keyStoreCopied = null;
         this._avatarBoundKey = null;
         if (this.state.avatarConflict) {
             try { this.state.avatarConflict.resolve({}); } catch (e) { /* never */ }

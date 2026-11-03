@@ -9,11 +9,11 @@
  *
  *   - the fetch carries the etags we have cached ([{id, etag}]); every
  *     contact with a stored picture comes back with `avatar` = {etag,
- *     content_type, size, modified, device_id}, plus the picture data only
+ *     contentType, size, modified, deviceId}, plus the picture data only
  *     where our etag differs. sylkrtc takes the data off the contacts and
  *     hands it over in an 'avatars' event: applyAvatars().
  *   - a picture is set or removed by a contact update carrying
- *     avatar = {data, content_type, device_id} or {remove: true, device_id}.
+ *     avatar = {data, contentType, deviceId, deviceName} or {remove: true, deviceId, deviceName}.
  *     The result is echoed to every device of the account in the same
  *     'avatars' event: the stored picture with its data, {code: 204} after a
  *     removal, {code, error} when storing failed (413, 507).
@@ -146,7 +146,7 @@ const EMPTY_INDEX = () => ({ v: 1, cache: {}, local: {}, state: {} });
  *
  * hooks (configure()):
  *   sendAvatar(remoteId, avatar) -> Promise<bool>   a contact update carrying
- *       avatar {data, content_type, device_id} or {remove: true, device_id};
+ *       avatar {data, contentType, deviceId} or {remove: true, deviceId};
  *       true when the server took the request (the outcome comes back
  *       through applyAvatars)
  *   refetch(reason)                 fetch the addressbook again
@@ -167,6 +167,8 @@ class AvatarStore {
         this.fs = opts.fs;
         this.rootDir = opts.rootDir || '';
         this.deviceId = opts.deviceId ? String(opts.deviceId) : null;
+        // for humans, kept by the server with what we write: "Sylk on motorola razr 60 ultra (Android)"
+        this.deviceName = opts.deviceName || null;
         this._log = opts.log || (() => {});
         this._now = opts.now || (() => Date.now());
         this._setTimeout = opts.setTimeout || setTimeout;
@@ -396,7 +398,7 @@ class AvatarStore {
     // Write picture data into the cache under (id, etag).
     async _storeCached(id, meta, base64) {
         const etag = meta.etag;
-        const contentType = String(meta.content_type || AVATAR_CONTENT_TYPE).split(';')[0].trim();
+        const contentType = String(meta.contentType || meta.content_type || AVATAR_CONTENT_TYPE).split(';')[0].trim();
         const name = safeFileName(id) + '.' + safeFileName(etag).slice(0, 40) + '.' + extensionFor(contentType);
         const old = this.index.cache[id];
         await this.fs.mkdirp(this.dir);
@@ -404,7 +406,7 @@ class AvatarStore {
         if (old && old.file && old.file !== name) await this._unlink(old.file);
         this.index.cache[id] = {
             file: name, etag, content_type: contentType,
-            size: meta.size || null, device_id: meta.device_id || null, modified: meta.modified || null,
+            size: meta.size || null, device_id: meta.deviceId || meta.device_id || null, modified: meta.modified || null,
         };
     }
 
@@ -489,7 +491,7 @@ class AvatarStore {
             }
             if (!item.data || !avatar.etag) continue;
 
-            if (waiting && waiting.kind === 'put' && avatar.device_id === this.deviceId) {
+            if (waiting && waiting.kind === 'put' && (avatar.deviceId || avatar.device_id) === this.deviceId) {
                 // Our own upload, echoed: the stored copy is the picture now.
                 this.awaiting.delete(rid);
                 await this._storeCached(rid, avatar, item.data);
@@ -658,8 +660,8 @@ class AvatarStore {
                 continue;
             }
             if (!have) missing.push(rid);
-            else if (meta.device_id !== cached.device_id || meta.modified !== cached.modified) {
-                cached.device_id = meta.device_id || null;
+            else if ((meta.deviceId || meta.device_id || null) !== cached.device_id || meta.modified !== cached.modified) {
+                cached.device_id = meta.deviceId || meta.device_id || null;
                 cached.modified = meta.modified || null;
             }
         }
@@ -1042,7 +1044,8 @@ class AvatarStore {
             return;
         }
         this.awaiting.set(rid, { lid, kind: 'put', file: e.file, reason, at: this._now() });
-        const sent = await this._send(rid, { data, content_type: AVATAR_CONTENT_TYPE, device_id: this.deviceId });
+        const sent = await this._send(rid, { data, contentType: AVATAR_CONTENT_TYPE, deviceId: this.deviceId,
+                                             deviceName: this.deviceName || undefined });
         if (!sent) {
             this.awaiting.delete(rid);
             this.log('Upload of the picture of ' + this._describe(lid, rid) + ' postponed (' + reason
@@ -1054,7 +1057,7 @@ class AvatarStore {
         if (gen !== this._gen || !this.enabled || !validName(rid)) return;
         if (this._awaitingFresh(rid)) return;
         this.awaiting.set(rid, { lid, kind: 'remove', at: this._now(), reason: 'removed' });
-        const sent = await this._send(rid, { remove: true, device_id: this.deviceId });
+        const sent = await this._send(rid, { remove: true, deviceId: this.deviceId, deviceName: this.deviceName || undefined });
         if (!sent) {
             this.awaiting.delete(rid);
             this.log('Cannot delete avatar ' + rid + ' now, retried later');

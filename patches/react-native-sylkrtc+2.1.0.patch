@@ -1,12 +1,127 @@
 diff --git a/node_modules/react-native-sylkrtc/lib/account.js b/node_modules/react-native-sylkrtc/lib/account.js
-index 909658a..dc9da86 100644
+index 909658a..6608dc2 100644
 --- a/node_modules/react-native-sylkrtc/lib/account.js
 +++ b/node_modules/react-native-sylkrtc/lib/account.js
-@@ -456,17 +456,35 @@ class Account extends EventEmitter {
+@@ -451,22 +451,150 @@ class Account extends EventEmitter {
+                 this._connection._addressbook._updateFailed(message);
+                 this._fetchAddressbook();
+                 break;
++            case 'private-key':
++                this._privateKeyAnswered(message.action, null, message.privateKey || {});
++                break;
++            case 'call-links':
++                this._callLinksAnswered(message);
++                break;
+             default:
+                 break;
          }
      }
  
 -    _fetchAddressbook() {
++    // The account's PGP key escrow in the SylkServer account storage
++    // (keys/pgp-private, SylkServer private_key.py). Both answer
++    // cb(error, privateKey) and emit 'privateKey' {action, privateKey}, with
++    // privateKey = {etag, contentType, size, modified, deviceId, deviceName,
++    // code, error, data}:
++    //   fetch: code 200 with data (base64 of the escrow record), 304 (the etag
++    //          given is current, no data), 404 (none stored)
++    //   store: code 201 or 200 (stored, no data), 412 (another device replaced
++    //          it first: fetch again), 400, 413
++    fetchPrivateKey(etag = null, cb = null) {
++        const req = {
++            sylkrtc: 'account-fetch-private-key',
++            account: this._id
++        };
++        if (etag) {
++            req.etag = etag;
++        }
++        this._privateKeyRequest('fetched', req, cb);
++    }
++
++    // options: {data (base64), contentType, deviceId, deviceName, ifMatch, ifNoneMatch}
++    storePrivateKey(options = {}, cb = null) {
++        const req = {
++            sylkrtc: 'account-store-private-key',
++            account: this._id,
++            data: options.data || ''
++        };
++        for (const name of ['contentType', 'deviceId', 'deviceName', 'ifMatch', 'ifNoneMatch']) {
++            if (options[name]) {
++                req[name] = options[name];
++            }
++        }
++        this._privateKeyRequest('stored', req, cb);
++    }
++
++    _privateKeyRequest(action, req, cb) {
++        if (!this._privateKeyWaiters) {
++            this._privateKeyWaiters = {fetched: [], stored: []};
++        }
++        // answered in order: the server handles an account's requests one at a time
++        this._privateKeyWaiters[action].push(cb);
++        this._sendRequest(req, (error) => {
++            if (error) {
++                DEBUG('Private key %s error: %s', action, error);
++                this._privateKeyAnswered(action, error, null);
++            }
++        });
++    }
++
++    // Temporary call links (SylkServer call_links.py): <web>/call/<token>@anonymous.invalid
++    // calls this account until the link expires, without showing its address.
++    //   callLinks('list', {}, cb)
++    //   callLinks('create', {name, expires, deviceId, deviceName}, cb)
++    //   callLinks('update', {id, name and/or expires}, cb)
++    //   callLinks('remove', {id}, cb)
++    // expires is in milliseconds since the epoch. cb(error, answer) and the
++    // 'callLinks' event get answer = {action, code, error, link, links}: links
++    // are all the links of the account, link the one acted upon, each
++    // {id, token, name, created, expires, device_id, device_name, calls,
++    // last_call, expired}. code 200, or 400, 404, 409 (too many), 500.
++    callLinks(action, options = {}, cb = null) {
++        const req = {
++            sylkrtc: 'account-call-links',
++            account: this._id,
++            action: action
++        };
++        for (const name of ['id', 'name', 'expires', 'deviceId', 'deviceName']) {
++            if (options[name] !== undefined && options[name] !== null) {
++                req[name] = options[name];
++            }
++        }
++        if (!this._callLinksWaiters) {
++            this._callLinksWaiters = [];
++        }
++        // answered in order: the server handles an account's requests one at a time
++        this._callLinksWaiters.push(cb);
++        this._sendRequest(req, (error) => {
++            if (error) {
++                DEBUG('Call links %s error: %s', action, error);
++                this._callLinksAnswered({action: action, code: 0, error: String(error)});
++            }
++        });
++    }
++
++    _callLinksAnswered(answer) {
++        const cb = this._callLinksWaiters && this._callLinksWaiters.length ? this._callLinksWaiters.shift() : null;
++        const error = answer.code === 200 ? null : (answer.error || 'error ' + answer.code);
++        if (cb) {
++            cb(error, answer);
++        }
++        this.emit('callLinks', answer);
++    }
++
++    _privateKeyAnswered(action, error, privateKey) {
++        const waiters = this._privateKeyWaiters && this._privateKeyWaiters[action];
++        const cb = waiters && waiters.length ? waiters.shift() : null;
++        if (cb) {
++            cb(error, privateKey);
++        }
++        if (!error) {
++            this.emit('privateKey', {action: action, privateKey: privateKey});
++        }
++    }
++
 +    // Public, UNGUARDED refetch. _fetchAddressbook() below runs once per
 +    // registration (it is gated on _addressbookFetched); this one is for a
 +    // caller that has been told the server addressbook changed and wants the
@@ -176,3 +291,140 @@ index 9096b53..6db1c72 100644
                          break;
                      case 'policy':
                          this._policies.set(addressbookData.policy.id, addressbookData.policy);
+diff --git a/node_modules/react-native-sylkrtc/lib/connection.js b/node_modules/react-native-sylkrtc/lib/connection.js
+index b182910..6cea84d 100644
+--- a/node_modules/react-native-sylkrtc/lib/connection.js
++++ b/node_modules/react-native-sylkrtc/lib/connection.js
+@@ -123,6 +123,16 @@ class Connection extends EventEmitter {
+                 && options.previousSessionToken.length > 0) {
+             req.previous_session_token = options.previousSessionToken;
+         }
++        // This device, for the list of the devices that use the account
++        // (SylkServer devices.py): its id and a name for humans,
++        // "Sylk on motorola razr 60 ultra (Android)". A server without the
++        // list ignores them.
++        if (typeof options.deviceId === 'string' && options.deviceId.length > 0) {
++            req.deviceId = options.deviceId;
++        }
++        if (typeof options.deviceName === 'string' && options.deviceName.length > 0) {
++            req.deviceName = options.deviceName;
++        }
+         this._sendRequest(req, (error, ack) => {
+             if (error) {
+                 DEBUG('add_account error: %s', error);
+diff --git a/node_modules/react-native-sylkrtc/lib/conference.js b/node_modules/react-native-sylkrtc/lib/conference.js
+index 09089d7..67aabed 100644
+--- a/node_modules/react-native-sylkrtc/lib/conference.js
++++ b/node_modules/react-native-sylkrtc/lib/conference.js
+@@ -41,6 +41,15 @@ class Participant extends EventEmitter {
+         // WebRTC tiles get their level from getStats instead, so this stays
+         // 0 for them.
+         this._audioLevel = 0;
++        // Radio PTT (sylkserver docs/radio-ptt.md): set when this SIP
++        // participant drives a two-way radio. null, or
++        // {state, by, elapsed, timeout, reason, receivedAt}; receivedAt is the
++        // local time the state arrived, so a countdown can run from
++        // elapsed/timeout without comparing clocks.
++        this._radioPtt = null;
++        if (options.radio_ptt) {
++            this._radioPtt = Object.assign({}, options.radio_ptt, {receivedAt: Date.now()});
++        }
+     }
+ 
+     get id() {
+@@ -79,6 +88,24 @@ class Participant extends EventEmitter {
+         return this._audioLevel;
+     }
+ 
++    get radioPtt() {
++        return this._radioPtt;
++    }
++
++    // Update the radio PTT state (null when the radio went away). Emits
++    // 'radioPttChanged' (old, new) when state, by, timeout or reason change;
++    // elapsed alone is not a change.
++    setRadioPtt(radioPtt) {
++        const next = radioPtt ? Object.assign({}, radioPtt, {receivedAt: Date.now()}) : null;
++        const key = (r) => r ? [r.state, r.by, r.timeout, r.reason].join('|') : '';
++        const old = this._radioPtt;
++        this._radioPtt = next;
++        if (key(old) !== key(next)) {
++            DEBUG(`Participant ${this.id} radio PTT: ${old ? old.state : 'none'} -> ${next ? next.state : 'none'}`);
++            this.emit('radioPttChanged', old, next);
++        }
++    }
++
+     // Update the server-reported mute state. Emits 'muteChanged'
+     // (oldMuted, newMuted) on this participant only when the value
+     // actually changes, so a tile can subscribe to its own participant
+@@ -633,6 +660,41 @@ class ConferenceCall extends EventEmitter {
+         this._sendRequest(req, null);
+     }
+ 
++    // Radio PTT (sylkserver docs/radio-ptt.md): press or release the radio of
++    // a SIP participant. `participantId` is the participant's publisherId (the
++    // conference focus's token for that device). The room forwards it to the
++    // radio; the resulting state comes back as the participant's radioPtt
++    // ('radioPttChanged'). Not a chat message: nothing is added to the
++    // conversation.
++    radioPtt(participantId, action='press') {
++        if (this._terminated) {
++            return null;
++        }
++        if (typeof participantId !== 'string' || participantId.length === 0) {
++            DEBUG('radioPtt: missing/empty participant id, ignoring');
++            return null;
++        }
++        if (action !== 'press' && action !== 'release') {
++            DEBUG('radioPtt: invalid action %s, ignoring', action);
++            return null;
++        }
++        const commandId = uuidv4();
++        DEBUG('Radio PTT %s for %s (id %s)', action, participantId, commandId);
++        const req = {
++            sylkrtc: 'videoroom-message',
++            session: this.id,
++            message_id: uuidv4(),
++            content: JSON.stringify({action: action, id: commandId, endpoint: participantId}),
++            content_type: 'application/vnd.agp.radio-ptt+json'
++        };
++        this._sendRequest(req, (error) => {
++            if (error) {
++                DEBUG('Radio PTT %s failed: %s', action, error);
++            }
++        });
++        return commandId;
++    }
++
+     toggleHand(session) {
+         DEBUG('Toggle hand state');
+         const req = {
+@@ -712,13 +774,16 @@ class ConferenceCall extends EventEmitter {
+             if (p.muted !== undefined) {
+                 participant.setMuted(p.muted);
+             }
++            if (p.radio_ptt !== undefined) {
++                participant.setRadioPtt(p.radio_ptt);
++            }
+             return participant;
+         }
+         participant = new Participant(
+             p.id,
+             new utils.Identity(p.uri, p.display_name),
+             this,
+-            {type: p.type, muted: p.muted}
++            {type: p.type, muted: p.muted, radio_ptt: p.radio_ptt}
+         );
+         this._participants.set(participant.id, participant);
+         this._participants.set(p.id, participant);
+@@ -829,6 +894,10 @@ class ConferenceCall extends EventEmitter {
+                 if (participant && message.muted !== undefined) {
+                     participant.setMuted(message.muted);
+                 }
++                // radio_ptt: present on a change, null when the radio went away
++                if (participant && message.radio_ptt !== undefined) {
++                    participant.setRadioPtt(message.radio_ptt);
++                }
+                 break;
+             case 'publishers-left':
+                 for (let pId of message.publishers) {

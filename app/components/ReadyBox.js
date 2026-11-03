@@ -546,11 +546,11 @@ class ReadyBox extends Component {
         // is deferred, so showing a "no private key" banner would be premature.)
         // `keyEscrowChecked` is the important one at startup. keyStatus.existsLocal
         // is false both when the account genuinely has no key AND during the
-        // seconds before the key row / the addressbook escrow have been read, so
+        // seconds before the key row / the account storage escrow have been read, so
         // the banner used to accuse the user of key loss on every cold start and
         // then vanish once the restore landed. app.js flips keyEscrowChecked only
         // once the answer is actually known (key restored, key generated, or the
-        // self contact read and carrying no escrow).
+        // account storage answered that it keeps no escrow).
         if (modalVisible || this.props.contactsSyncing || !this.props.keyEscrowChecked || !noLocalKey) {
             this._clearNoPrivateKeyWarningTimer();
             if (this.state.showNoPrivateKeyWarning) {
@@ -1064,6 +1064,9 @@ class ReadyBox extends Component {
     }
 
     get showCallButtons() {
+        if (this.props.conferenceConnecting) {
+            return false;
+        }
         if (this.props.call || this.state.recorderState.recording || this.state.recorderState.playRecording || this.state.recorderState.previewRecording || this.state.recorderState.recordingFile || this.props.shareToContacts) {
             return false;
         }
@@ -1646,15 +1649,7 @@ class ReadyBox extends Component {
                 ],
             }});
         } else if (this.state.contactsFilter === 'deleted') {
-            this.setState({ confirmDialog: {
-                title: 'Delete permanently',
-                message: 'Permanently delete ' + uris.length + ' contact' + (uris.length > 1 ? 's' : '')
-                    + '? This also removes ' + (uris.length > 1 ? 'them' : 'it') + ' from the server.',
-                actions: [
-                    {label: 'Delete', destructive: true, onPress: () => { this.closeConfirmDialog(); this.props.hardDeleteContacts(uris); }},
-                    {label: 'Cancel', cancel: true, onPress: () => this.closeConfirmDialog()},
-                ],
-            }});
+            this.confirmDeletePermanently(uris);
         } else {
             this.props.softDeleteContacts(uris);
             // Stay in the main list: after a soft delete, drop back to All
@@ -1662,6 +1657,27 @@ class ReadyBox extends Component {
             // category. The user asked to remain on the normal contacts view.
             this.setState({ contactsFilter: null });
         }
+    }
+
+    // Says how many messages go with them before anything is erased.
+    confirmDeletePermanently = async (uris) => {
+        let count = null;
+        if (typeof this.props.deletedContactsMessageCount === 'function') {
+            try { count = await this.props.deletedContactsMessageCount(uris); } catch (e) { count = null; }
+        }
+        const them = uris.length > 1 ? 'them' : 'it';
+        const msgs = (count === null) ? ''
+            : (count === 0 ? ' No messages are stored for ' + them + '.'
+               : ' ' + count + ' message' + (count === 1 ? '' : 's') + ' will be deleted with ' + them + ', on this device and on your other devices.');
+        this.setState({ confirmDialog: {
+                title: 'Delete permanently',
+                message: 'Permanently delete ' + uris.length + ' contact' + (uris.length > 1 ? 's' : '')
+                    + '? This also removes ' + them + ' from the server.' + msgs,
+                actions: [
+                    {label: 'Delete', destructive: true, onPress: () => { this.closeConfirmDialog(); this.props.hardDeleteContacts(uris); }},
+                    {label: 'Cancel', cancel: true, onPress: () => this.closeConfirmDialog()},
+                ],
+            }});
     }
 
     handleSearch(inputText, contact) {
@@ -3829,6 +3845,8 @@ class ReadyBox extends Component {
 						ejectContact={this.props.ejectContact}
 						hardDeleteContacts={this.props.hardDeleteContacts}
 						contactHasStoredMessages={this.props.contactHasStoredMessages}
+						deletedContactsMessageCount={this.props.deletedContactsMessageCount}
+						editDeletedContact={this.props.editDeletedContact}
 						contacts={this.props.addressBookContacts}
 						targetUri={this.state.targetUri}
 						fontScale = {this.props.fontScale}
@@ -4030,6 +4048,27 @@ class ReadyBox extends Component {
 
 
                 </View>
+
+                {/* Audio conference connecting: Cancel (hangup) floats at
+                    the bottom, where the conference action bar's hangup
+                    lands once the call is established (bottom:50 Android,
+                    bottom:10 iOS — same as styles.audioViewActionBar). */}
+                {this.props.conferenceConnecting ?
+                <View pointerEvents="box-none"
+                      style={{position: 'absolute', left: 0, right: 0,
+                              bottom: Platform.OS === 'ios' ? 10 : 50,
+                              alignItems: 'center', zIndex: 2000, elevation: 30}}>
+                    <TouchableHighlight style={styles.roundshape}>
+                        <IconButton
+                            style={redButtonClass}
+                            size={32}
+                            onPress={this.props.cancelConnectingConference}
+                            icon="phone-hangup"
+                            accessibilityLabel="Cancel conference"
+                        />
+                    </TouchableHighlight>
+                </View>
+                : null}
 
                 <ConferenceModal
                     show={this.props.showConferenceModal}

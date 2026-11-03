@@ -27,6 +27,17 @@ class Conference extends React.Component {
         this.userHangup = false;
         this.ended = false;
         this.started = false;
+        // Single-flight guards for the join. startCallWhenReady can be
+        // kicked from several places (callUUID prop change, mediaPlaying,
+        // confirmStartCall, audio auto-join); each new invocation bumps
+        // _startGen so older polling loops bail. _joinPending is set
+        // synchronously in start() and covers the RINGBACK_DELAY window
+        // before joinConference() returns and state.currentCall is set —
+        // without it a second loop saw currentCall==null and joined the
+        // same room again with the same id ("Session ID ... already in
+        // use"), and that failed leg's teardown ended the good one.
+        this._startGen = 0;
+        this._joinPending = false;
         this.participants = [];
         
         let room = this.props.targetUri ? this.props.targetUri.toLowerCase() : '';
@@ -97,7 +108,48 @@ class Conference extends React.Component {
         }
     }
 
+	/** Audio conference before the call is established (and not a
+	 *  reconnect): nothing of ours is on screen. */
+	_isAudioConnecting() {
+		const isVideo = !!(this.props.proposedMedia && this.props.proposedMedia.video === true);
+		return !isVideo && !this.state.reconnectingCall && this.state.callState !== 'established';
+	}
+
+	/** Joining because the user pressed Accept on an incoming
+	 *  conference invite (CallManager.acceptCall). Invitees join in
+	 *  audio mode and take the audio-connecting path: the room's chat
+	 *  stays up underneath (app.js selects the room contact in
+	 *  callKeepStartConference) with a Cancel button until established,
+	 *  then ConferenceBox mounts in audio view and, for a video invite,
+	 *  asks about the camera (promptCameraOnStart). */
+	_isAcceptedInvite() {
+		return !!(this.props.proposedMedia && this.props.proposedMedia.acceptedInvite);
+	}
+
+	/** LocalMedia is not mounted for an audio conference, so its
+	 *  componentDidMount → mediaPlaying no longer starts the join; do it
+	 *  here once local media is available. */
+	_startAudioJoinOnce() {
+		if (this._audioJoinStarted || this.ended) return;
+		if (!this._isAudioConnecting() || this.state.localMedia === null) return;
+		this._audioJoinStarted = true;
+		this.mediaPlaying();
+	}
+
+	/** Tell app.js whether the audio conference is still connecting, so
+	 *  it keeps the message pane up (with a Cancel button) until then. */
+	_reportAudioConnecting(force=null) {
+		const c = force !== null ? force : (this._isAudioConnecting() && !this.ended);
+		if (c === this._reportedAudioConnecting) return;
+		this._reportedAudioConnecting = c;
+		if (typeof this.props.setAudioConferenceConnecting === 'function') {
+			this.props.setAudioConferenceConnecting(c, c ? () => this.hangup('user_cancel_conference') : null);
+		}
+	}
+
 	componentDidUpdate(prevProps, prevState) {
+		this._startAudioJoinOnce();
+		this._reportAudioConnecting();
 		 if (prevState.isLandscape !== this.state.isLandscape) {
 		     console.log('---- Conference isLandscape', this.state.isLandscape);
 			 //this.setState({searchContacts: this.state.orientation == 'portrait'});
@@ -109,6 +161,8 @@ class Conference extends React.Component {
         if (this.state.currentCall) {
             this.state.currentCall.on('stateChanged', this.callStateChanged);
         }
+        this._startAudioJoinOnce();
+        this._reportAudioConnecting();
         // Delay the "Starting conference… Cancel" fallback so it doesn't
         // flash for a moment when getUserMedia resolves quickly.
         this._fallbackTimer = setTimeout(() => {
@@ -118,6 +172,7 @@ class Conference extends React.Component {
 
     componentWillUnmount() {
         this.ended = true;
+        this._reportAudioConnecting(false);
 
         if (this._fallbackTimer) {
             clearTimeout(this._fallbackTimer);
@@ -239,7 +294,7 @@ class Conference extends React.Component {
         // would be a confusing extra step.
         const isVideo = !!(this.props.proposedMedia && this.props.proposedMedia.video === true);
         const isReconnect = !!this.state.reconnectingCall;
-        if (isVideo && !isReconnect && !this.state.userStartedCall) {
+        if (isVideo && !isReconnect && !this.state.userStartedCall && !this._isAcceptedInvite()) {
             // Wait for confirmStartCall (user tap OR
             // LocalMedia's auto-start countdown firing).
             return;
@@ -296,11 +351,21 @@ class Conference extends React.Component {
             return false;
         }
 
+        if (this._joinPending) {
+            console.log('Conference: join already pending');
+            return false;
+        }
+
         return true;
     }
 
     async startCallWhenReady() {
-        utils.timestampedLog('Conference: start conference [call] when ready to', this.state.room);
+        if (this._joinPending || this.state.currentCall) {
+            utils.timestampedLog('Conference: start conference [call] when ready skipped — join already pending/active', this.state.callUUID);
+            return;
+        }
+        const gen = ++this._startGen;
+        utils.timestampedLog('Conference: start conference [call] when ready to', this.state.room, 'gen', gen);
         this.waitCounter = 0;
 
         //utils.timestampedLog('Conference: waiting for connecting to the conference', this.waitInterval, 'seconds');
@@ -329,6 +394,15 @@ class Conference extends React.Component {
             // here.
             if (this.ended) {
                 console.log('Conference: startCallWhenReady bailing (component unmounted)');
+                return;
+            }
+
+            if (gen !== this._startGen) {
+                console.log('Conference: startCallWhenReady gen', gen, 'superseded by', this._startGen);
+                return;
+            }
+
+            if (this._joinPending) {
                 return;
             }
 
@@ -364,9 +438,11 @@ class Conference extends React.Component {
     }
 
     start() {
-        if (this.state.currentCall) {
-            console.log('Conference: call already in progress');
+        if (this.state.currentCall || this._joinPending) {
+            utils.timestampedLog('Conference: start() ignored — call already in progress/pending', this.state.callUUID);
+            return;
         }
+        this._joinPending = true;
         
         //console.log('Conference START');
 
@@ -421,11 +497,13 @@ class Conference extends React.Component {
 		// If the user cancelled / navigated away during the delay,
 		// don't join a conference nobody is looking at.
 		if (this.ended) {
+			this._joinPending = false;
 			this.props.stopRingback();
 			return;
 		}
 
 		let confCall = this.state.account.joinConference(this.state.room.toLowerCase(), options);
+		this._joinPending = false;
 
 		if (!confCall) {
 			this.props.stopRingback();
@@ -607,6 +685,10 @@ class Conference extends React.Component {
                         notificationCenter = {this.props.notificationCenter}
                         call = {this.state.currentCall}
                         audioOnly = {this.props.proposedMedia ? !this.props.proposedMedia.video: false}
+                        /* Accepted a VIDEO invite (joined audio, see
+                           CallManager.acceptCall): offer the "Enable your
+                           camera?" preview as soon as the conference is up. */
+                        promptCameraOnStart = {this._isAcceptedInvite() && !!(this.props.proposedMedia && this.props.proposedMedia.promptCamera)}
                         reconnectingCall={this.state.reconnectingCall}
                         connection = {this.state.connection}
                         messages = {this.state.messages}
@@ -670,12 +752,18 @@ class Conference extends React.Component {
 						ensurePstnCallerIdCaptured = {this.props.ensurePstnCallerIdCaptured}
                    />
                 );
+            } else if (media === 'audio' && !this.state.reconnectingCall) {
+                // Audio conference connecting: no LocalMedia screen. app.js
+                // keeps the message pane underneath until established; the
+                // join is driven by _startAudioJoinOnce (LocalMedia's mount
+                // used to do it via mediaPlaying).
+                box = null;
             } else {
                 box = (
                     <LocalMedia
                         call = {this.state.currentCall}
                         remoteUri = {this.state.room}
-                        remoteDisplayName = {this.state.room}
+                        remoteDisplayName = {(this.props.callContact && this.props.callContact.name) || this.state.room}
                         localMedia = {this.state.localMedia}
                         mediaPlaying = {this.mediaPlaying}
                         hangupCall = {this.hangup}
@@ -707,13 +795,13 @@ class Conference extends React.Component {
 						// `false` so LocalMedia behaves as it did
 						// before this change (no preview gating,
 						// no countdown).
-						awaitingUserCallStart={media === 'video' && !this.state.userStartedCall && !this.state.reconnectingCall}
+						awaitingUserCallStart={media === 'video' && !this.state.userStartedCall && !this.state.reconnectingCall && !this._isAcceptedInvite()}
 						confirmStartCall={this.confirmStartCall}
                     />
                 );
             }
 
-        } else if (this.state.showFallback) {
+        } else if (this.state.showFallback && !this._isAudioConnecting()) {
             // localMedia is still null AND we've been waiting for over
             // 1.5s. Render a minimal "Acquiring media…" view with a
             // Cancel button so the user can always escape if it hangs.

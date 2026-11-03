@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { getModalColors } from '../paperTheme';
 import ThemedModalSurface from './ThemedModalSurface';
-import { Linking, Platform, Modal, View, TouchableWithoutFeedback, KeyboardAvoidingView, ScrollView, Dimensions } from 'react-native';
+import { Linking, Platform, Modal, View, Pressable, ScrollView, Dimensions } from 'react-native';
 import PropTypes from 'prop-types';
 import { Text, Surface, Button } from 'react-native-paper';
 
@@ -54,6 +54,7 @@ const styles = StyleSheet.create({
   donateButton: {
     marginTop: 12,
     marginHorizontal: 12,
+    marginBottom: 20,
   },
   updateButton: {
     marginTop: 12,
@@ -136,14 +137,12 @@ const AboutModal = (props) => {
          whichever orientation the user is in. */
       supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
     >
-      <TouchableWithoutFeedback onPress={props.close}>
-        <View style={containerStyles.overlay}>
-          <KeyboardAvoidingView
-            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-            keyboardVerticalOffset={Platform.OS === 'ios' ? 60 : 20}
-          >
-            {/* Block dismiss when taps land inside the card. */}
-            <TouchableWithoutFeedback onPress={() => {}}>
+      {/* Sibling backdrop behind the card instead of TouchableWithoutFeedback
+          wrappers, which grab the responder at touch start so the ScrollView
+          loses pans on Android (same fix as PreferencesModal). No text input
+          here, so no KeyboardAvoidingView either. */}
+      <View style={containerStyles.overlay}>
+        <Pressable style={StyleSheet.absoluteFillObject} onPress={props.close} accessibilityLabel="Close" />
               <ThemedModalSurface style={[containerStyles.modalSurface, _surfaceExtra]}>
                 <ScrollView
                   style={{ maxHeight: _scrollMaxHeight }}
@@ -217,10 +216,7 @@ const AboutModal = (props) => {
                   </View>
                 </ScrollView>
               </ThemedModalSurface>
-            </TouchableWithoutFeedback>
-          </KeyboardAvoidingView>
-        </View>
-      </TouchableWithoutFeedback>
+      </View>
     </Modal>
   );
 };

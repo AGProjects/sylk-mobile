@@ -1,19 +1,25 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { getModalColors } from '../paperTheme';
 import ThemedModalSurface from './ThemedModalSurface';
 import {  Platform, Linking } from 'react-native';
 import { Modal, View, TouchableWithoutFeedback, Keyboard, KeyboardAvoidingView, ScrollView, StyleSheet } from 'react-native';
-import { Text, IconButton, Surface, Portal } from 'react-native-paper';
+import { Text, IconButton, Button, Surface, Portal } from 'react-native-paper';
 import QRCode from 'react-native-qrcode-svg';
 
 import PropTypes from 'prop-types';
 import Share from 'react-native-share';
 import utils from '../utils';
+import CallLinksModal from './CallLinksModal';
 
 import containerStyles from '../assets/styles/ContainerStyles';
 import styles from '../assets/styles/ContentStyles';
 
-const CallMeMaybeModal = ({ show, close, callUrl, notificationCenter }) => {
+const CallMeMaybeModal = ({ show, close, callUrl, notificationCenter, temporaryCallLinks, callLinks, publicUrl, accountId }) => {
+
+  // Temporary links replace this modal (one Modal at a time); closing them
+  // closes both, Call me maybe does not come back.
+  const [showLinks, setShowLinks] = useState(false);
+  useEffect(() => { if (!show) setShowLinks(false); }, [show]);
 
   const sipUri = callUrl.split('/').slice(-1)[0];
 
@@ -46,10 +52,24 @@ const CallMeMaybeModal = ({ show, close, callUrl, notificationCenter }) => {
   };
 
 	const handleClose = () => {
+	  setShowLinks(false);
 	  close();           // call parent close
 	};
 
   if (!show) return null;
+
+  if (showLinks) {
+    return (
+      <CallLinksModal
+        show
+        close={handleClose}
+        accountId={accountId}
+        publicUrl={publicUrl}
+        callLinks={callLinks}
+        notificationCenter={notificationCenter}
+      />
+    );
+  }
 
    const title= "Call me, maybe?";
 
@@ -103,6 +123,14 @@ const CallMeMaybeModal = ({ show, close, callUrl, notificationCenter }) => {
 
               </View>
 
+              {temporaryCallLinks && callLinks ? (
+                <View style={{ alignItems: 'center', marginBottom: 12 }}>
+                  <Button mode="outlined" icon="link-variant" onPress={() => setShowLinks(true)}>
+                    Temporary links
+                  </Button>
+                </View>
+              ) : null}
+
                {/* Modal content end */}
               </ThemedModalSurface>
             </TouchableWithoutFeedback>
@@ -117,7 +145,12 @@ CallMeMaybeModal.propTypes = {
   show: PropTypes.bool,
   close: PropTypes.func.isRequired,
   callUrl: PropTypes.string,
-  notificationCenter: PropTypes.func.isRequired
+  notificationCenter: PropTypes.func.isRequired,
+  // The server has temporary call links (sylk-config temporaryCallLinks)
+  temporaryCallLinks: PropTypes.bool,
+  callLinks: PropTypes.func,
+  publicUrl: PropTypes.string,
+  accountId: PropTypes.string
 };
 
 export default CallMeMaybeModal;

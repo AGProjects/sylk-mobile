@@ -421,8 +421,17 @@ class ConferenceHeader extends React.Component {
         const room = this.state.remoteUri.split('@')[0];
         let displayName = (this.state.displayName && this.state.displayName !== this.state.remoteUri) ? this.state.displayName : room;
         let callDetail = '';
-        
-        displayName = 'Room ' + displayName;
+
+        // The room's display name, or its username: never a full address
+        // (a contact named after the room's conference URI would put
+        // "room@conference.domain" in the title). In portrait the title has
+        // no room for the "Room " prefix; the Text ellipsizes the rest.
+        if (displayName && displayName.indexOf('@') > -1) {
+            displayName = displayName.split('@')[0];
+        }
+        if (this.state.isLandscape) {
+            displayName = 'Room ' + displayName;
+        }
 
         // Count of OTHER participants in the room (excluding self and
         // the audio bridge), passed in as a distinct prop so this
@@ -597,7 +606,9 @@ class ConferenceHeader extends React.Component {
 			  <Appbar.BackAction onPress={this.goBack} color="white" />
 
 			  {/* Title + Subtitle */}
-			  <View style={{ flexDirection: 'column', justifyContent: 'center', flex: 1 }}>
+			  {/* minWidth: the right-hand cluster (landscape call controls,
+			      Push to Talk) must not squeeze the title to nothing. */}
+			  <View style={{ flexDirection: 'column', justifyContent: 'center', flex: 1, minWidth: 90 }}>
 				<Text style={{ fontSize: 16, fontWeight: 'bold', color: 'white' }}
 				numberOfLines={1}
 				ellipsizeMode="tail"
@@ -631,7 +642,7 @@ class ConferenceHeader extends React.Component {
 			  </View>
 
 			  {/* Right-aligned buttons */}
-			  <View style={{ flexDirection: 'row', alignItems: 'center'}}>
+			  <View style={{ flexDirection: 'row', alignItems: 'center', flexShrink: 1}}>
 				{/* In landscape, the call-control buttons live inline in
 				    the navbar (space is tight). In portrait they render
 				    as a floating overlay in ConferenceBox, below the
@@ -744,7 +755,9 @@ class ConferenceHeader extends React.Component {
 				            this.props.toggleViewMode();
 				        }
 				    };
-				    const _iconSize = 23;   // 20 → 23 (≈ +15%)
+				    // Portrait has little room for the title: smaller, tighter glyphs.
+				    const _iconSize = this.state.isLandscape ? 23 : 20;
+				    const _glyphGap = this.state.isLandscape ? 5 : 3;
 				    const _activeColor = 'white';
 				    const _dimColor = 'rgba(255,255,255,0.45)';
 				    const _color = (which) => which === _current ? _activeColor : _dimColor;
@@ -760,7 +773,7 @@ class ConferenceHeader extends React.Component {
 				          // rather than three outlines, one per glyph.
 				          // Padding adds breathing room inside the
 				          // pill so the glyphs don't kiss the border.
-				          paddingHorizontal: 8,
+				          paddingHorizontal: this.state.isLandscape ? 8 : 4,
 				          paddingVertical: 4,
 				          borderWidth: 1,
 				          borderColor: 'rgba(255,255,255,0.55)',
@@ -783,7 +796,7 @@ class ConferenceHeader extends React.Component {
 				          accessibilityRole="button"
 				          accessibilityLabel="Switch to chat view"
 				          hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-				          style={{ marginHorizontal: 5, overflow: 'visible' }}
+				          style={{ marginHorizontal: _glyphGap, overflow: 'visible' }}
 				        >
 				          <Icon name="chat" size={_iconSize} color={_color('chat')} />
 				          {(this.props.chatUnreadCount | 0) > 0 ? (
@@ -822,7 +835,7 @@ class ConferenceHeader extends React.Component {
 				          accessibilityRole="button"
 				          accessibilityLabel="Switch to audio view"
 				          hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-				          style={{ marginHorizontal: 5 }}
+				          style={{ marginHorizontal: _glyphGap }}
 				        >
 				          <Icon name="account-voice" size={_iconSize} color={_color('audio')} />
 				        </TouchableOpacity>
@@ -840,7 +853,7 @@ class ConferenceHeader extends React.Component {
 				          accessibilityRole="button"
 				          accessibilityLabel="Switch to video view"
 				          hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-				          style={{ marginHorizontal: 5 }}
+				          style={{ marginHorizontal: _glyphGap }}
 				        >
 				          {(() => {
 				            const _camColor = _color('video');

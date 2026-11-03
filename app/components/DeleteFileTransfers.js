@@ -4,12 +4,12 @@ import { getModalColors } from '../paperTheme';
 import PropTypes from 'prop-types';
 import autoBind from 'auto-bind';
 import {
-  View,
-  Platform,
-  Modal,
-  TouchableWithoutFeedback,
-  KeyboardAvoidingView,
-  ScrollView,
+    View,
+    Platform,
+    Modal,
+    KeyboardAvoidingView,
+    ScrollView,
+    Pressable,
 } from 'react-native';
 import { Text, Button, Surface, Switch, Checkbox } from 'react-native-paper';
 import PlatformToggle from './PlatformToggle';
@@ -322,14 +322,13 @@ class DeleteFileTransfers extends Component {
            whichever orientation the user is in. */
         supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
       >
-        <TouchableWithoutFeedback onPress={this.close}>
-          <View style={containerStyles.overlay}>
+        <View style={containerStyles.overlay}>
+          {/* Backdrop behind the card instead of TouchableWithoutFeedback wrappers: those grab the responder at touch start and the ScrollView loses pans on Android (see PreferencesModal). */}
+          <Pressable style={StyleSheet.absoluteFillObject} onPress={this.close} accessibilityLabel="Close" />
             <KeyboardAvoidingView
               behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
               keyboardVerticalOffset={Platform.OS === 'ios' ? 60 : 20}
             >
-              {/* Block dismiss when taps land inside the card. */}
-              <TouchableWithoutFeedback onPress={() => {}}>
                 <ThemedModalSurface style={containerStyles.modalSurface}>
                   <ScrollView
                     style={{ maxHeight: 520 }}
@@ -432,10 +431,8 @@ class DeleteFileTransfers extends Component {
                     ) : null}
                   </ScrollView>
                 </ThemedModalSurface>
-              </TouchableWithoutFeedback>
             </KeyboardAvoidingView>
-          </View>
-        </TouchableWithoutFeedback>
+        </View>
       </Modal>
     );
   }

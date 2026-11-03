@@ -10,9 +10,9 @@ import {
     View,
     ScrollView,
     TouchableOpacity,
-    TouchableWithoutFeedback,
     StyleSheet,
-    Platform
+    Platform,
+    Pressable,
 } from 'react-native';
 import { Surface, Text, Button } from 'react-native-paper';
 import Icon from '@react-native-vector-icons/material-design-icons';
@@ -451,11 +451,9 @@ class SpeakerSelectionModal extends Component {
                    whichever orientation the user is in. */
                 supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
             >
-                <TouchableWithoutFeedback onPress={this.handleCancel}>
-                    <View style={styles.overlay}>
-                        {/* Stop the backdrop tap from bubbling when
-                            tapping anywhere inside the card. */}
-                        <TouchableWithoutFeedback onPress={() => {}}>
+                <View style={styles.overlay}>
+                    {/* Backdrop behind the card instead of TouchableWithoutFeedback wrappers: those grab the responder at touch start and the ScrollView loses pans on Android (see PreferencesModal). */}
+                    <Pressable style={StyleSheet.absoluteFillObject} onPress={this.handleCancel} accessibilityLabel="Close" />
                             <ThemedModalSurface style={[styles.card, { backgroundColor: getModalColors().surface }]}>
                                 <Text style={styles.title}>Speaker selection</Text>
 
@@ -496,9 +494,7 @@ class SpeakerSelectionModal extends Component {
                                     );
                                 })()}
                             </ThemedModalSurface>
-                        </TouchableWithoutFeedback>
-                    </View>
-                </TouchableWithoutFeedback>
+                </View>
             </Modal>
         );
     }

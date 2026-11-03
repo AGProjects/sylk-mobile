@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import ThemedModalSurface from './ThemedModalSurface';
-import { Platform, Modal, View, Clipboard, TouchableWithoutFeedback, KeyboardAvoidingView, ScrollView, StyleSheet, Dimensions } from 'react-native';
+import { Platform, Modal, View, Clipboard, TouchableWithoutFeedback, KeyboardAvoidingView, ScrollView, StyleSheet, Dimensions, Pressable } from 'react-native';
 import PropTypes from 'prop-types';
 import { Text, Surface, Button, ActivityIndicator } from 'react-native-paper';
 import QRCode from 'react-native-qrcode-svg';
@@ -103,10 +103,10 @@ const ExportDataModal = (props) => {
       onRequestClose={close}
       supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
     >
-      <TouchableWithoutFeedback onPress={close}>
-        <View style={containerStyles.overlay}>
+      <View style={containerStyles.overlay}>
+        {/* Backdrop behind the card instead of TouchableWithoutFeedback wrappers: those grab the responder at touch start and the ScrollView loses pans on Android (see PreferencesModal). */}
+        <Pressable style={StyleSheet.absoluteFillObject} onPress={close} accessibilityLabel="Close" />
           <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-            <TouchableWithoutFeedback onPress={() => {}}>
               <ThemedModalSurface style={[containerStyles.modalSurface, _surfaceExtra]}>
                 <ScrollView style={{ maxHeight: _scrollMaxHeight }} keyboardShouldPersistTaps="handled">
                   <Text style={containerStyles.title}>Data export</Text>
@@ -163,10 +163,8 @@ const ExportDataModal = (props) => {
                   </View>
                 </ScrollView>
               </ThemedModalSurface>
-            </TouchableWithoutFeedback>
           </KeyboardAvoidingView>
-        </View>
-      </TouchableWithoutFeedback>
+      </View>
     </Modal>
   );
 };

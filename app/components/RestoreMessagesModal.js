@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import ThemedModalSurface from './ThemedModalSurface';
-import { Modal, View, ScrollView, TouchableWithoutFeedback, StyleSheet, Dimensions } from 'react-native';
+import { Modal, View, ScrollView, StyleSheet, Dimensions, Pressable } from 'react-native';
 import PropTypes from 'prop-types';
 import { Text, Surface, Button, ActivityIndicator } from 'react-native-paper';
 
@@ -124,9 +124,9 @@ const RestoreMessagesModal = (props) => {
   return (
     <Modal style={containerStyles.container} visible={!!props.show} transparent animationType="fade"
       onRequestClose={close} supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}>
-      <TouchableWithoutFeedback onPress={close}>
-        <View style={containerStyles.overlay}>
-          <TouchableWithoutFeedback onPress={() => {}}>
+      <View style={containerStyles.overlay}>
+        {/* Backdrop behind the card instead of TouchableWithoutFeedback wrappers: those grab the responder at touch start and the ScrollView loses pans on Android (see PreferencesModal). */}
+        <Pressable style={StyleSheet.absoluteFillObject} onPress={close} accessibilityLabel="Close" />
             <ThemedModalSurface style={[containerStyles.modalSurface, _surfaceExtra]}>
               <Text style={containerStyles.title}>Restore messages</Text>
               <ScrollView style={{ maxHeight: _scrollMaxHeight }} keyboardShouldPersistTaps="handled">
@@ -211,9 +211,7 @@ const RestoreMessagesModal = (props) => {
                 <Button onPress={close}>Close</Button>
               </View>
             </ThemedModalSurface>
-          </TouchableWithoutFeedback>
-        </View>
-      </TouchableWithoutFeedback>
+      </View>
     </Modal>
   );
 };

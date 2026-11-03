@@ -225,6 +225,54 @@ function isIpDomain(uri) {
     return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(domain);
 }
 
+// Whether an address belongs to one network only: a Bonjour instance id (a uuid,
+// bare or urn:uuid:, or the user part of <id>@bonjour.local), or a host that is a
+// private, loopback or link-local IP or a .local name ('local' included). The XCAP
+// addressbook is shared by every device of the account, on any network, and the
+// Bonjour account has none: such an address is never written to it, and one found
+// there is removed. Public IP addresses are not LAN addresses. The rule of every
+// client (Blink util.is_lan_address, Blink Qt uris.is_lan_address,
+// sylk-addressbook --check).
+const INSTANCE_ID_RE = /^(urn:uuid:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isPrivateIPv4(a) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(a);
+    if (!m) return null;
+    const o = m.slice(1).map(Number);
+    if (o.some(x => x > 255)) return null;
+    return o[0] === 10 || o[0] === 127 || (o[0] === 172 && o[1] >= 16 && o[1] <= 31)
+        || (o[0] === 192 && o[1] === 168) || (o[0] === 169 && o[1] === 254) || o[0] === 0;
+}
+
+function isPrivateIPv6(a) {
+    if (a.indexOf(':') === -1) return null;
+    const v = a.toLowerCase();
+    if (v === '::1' || v === '::') return true;
+    if (/^fe[89ab][0-9a-f]?:/.test(v)) return true;      // fe80::/10 link-local
+    if (/^f[cd][0-9a-f]{0,2}:/.test(v)) return true;     // fc00::/7 unique local
+    const mapped = /^::ffff:(\d{1,3}(\.\d{1,3}){3})$/.exec(v);
+    if (mapped) return !!isPrivateIPv4(mapped[1]);
+    return false;
+}
+
+function isLanAddress(uri) {
+    let text = String(uri || '').trim().replace(/^(sips?:|tel:)/i, '').split(';')[0];
+    if (!text) return false;
+    const at = text.lastIndexOf('@');
+    const user = at > -1 ? text.substring(0, at) : '';
+    if (INSTANCE_ID_RE.test(text)) return true;
+    if (at > -1 && INSTANCE_ID_RE.test(user) && text.substring(at + 1).toLowerCase() === 'bonjour.local') return true;
+    if (at === -1) return false;
+    let host = text.substring(at + 1).trim().toLowerCase();
+    if (host.startsWith('[')) host = host.substring(1, host.indexOf(']') > -1 ? host.indexOf(']') : host.length);
+    else if ((host.match(/:/g) || []).length === 1) host = host.split(':')[0];      // host:port
+    const v4 = isPrivateIPv4(host);
+    if (v4 !== null) return v4;
+    const v6 = isPrivateIPv6(host);
+    if (v6 !== null) return v6;
+    return host === 'local' || host.endsWith('.local');
+}
+
 // All URIs a local contact owns (primary + extras), lowercased and deduped.
 function localContactUris(c) {
     const out = [];
@@ -343,6 +391,24 @@ function isDeviceLocalName(key) {
     return AUTO_LOCAL_GROUPS.has(key) && !GROUP_KINDS[key];
 }
 
+// Groups another client owns and this app never writes: Blink's trash, the
+// Deleted group ('_deleted'). This app keeps its own deleted contacts locally
+// (deleted_timestamp); the server group is changed only by the client whose
+// user deletes or restores a contact. Writing it from here -- adopting it as a
+// tag, re-adding members, or replacing its member list from a cached copy --
+// put back contacts restored or deleted for good on the other devices.
+const FOREIGN_GROUP_IDS = new Set(['_deleted']);
+const FOREIGN_GROUP_KEYS = new Set(['deleted']);
+
+function isForeignGroup(g) {
+    if (!g) return false;
+    return FOREIGN_GROUP_IDS.has(String(g.id || '')) || FOREIGN_GROUP_KEYS.has(capitalizeGroup(g.name || '').toLowerCase());
+}
+
+function isForeignTag(tag) {
+    return FOREIGN_GROUP_KEYS.has(tagToGroupName(tag).toLowerCase());
+}
+
 // Server-style id: 'id' followed by digits (no hyphens - XCAP node addressing
 // breaks on them).
 function generateServerId() {
@@ -452,7 +518,8 @@ function create(context) {
         const dom = u.substring(at + 1);
         const cd = String(confDomain() || '').toLowerCase();
         return (cd && dom === cd)
-            || dom.startsWith('conference.');
+            || dom.startsWith('conference.')
+            || dom.startsWith('videoconference.');
     }
 
     // R5: conference URI whose username starts with '0' is an anomaly -> purge.
@@ -574,12 +641,13 @@ function create(context) {
     }
 
     // Whether a contact legitimately belongs to a tag's group: 'tel' needs a
-    // real phone number; 'calls' excludes conference contacts.
+    // real phone number; 'calls' and 'messages' (legacy 'chat') exclude
+    // conference contacts -- a room is in Conference, never in Messages.
     function contactQualifiesForTag(c, tag) {
         const t = (tag || '').toLowerCase();
         const uri = (c && c.uri) || '';
         if (t === 'tel') return !!isPhoneNumber(uri, confDomain());
-        if (t === 'calls') return !isConferenceUri(uri);
+        if (t === 'calls' || t === 'messages' || t === 'chat') return !isConferenceUri(uri);
         return true;
     }
 
@@ -615,6 +683,7 @@ module.exports = {
     uriUsername,
     isLocalDomain,
     isIpDomain,
+    isLanAddress,
     localContactUris,
     // groups
     NON_GROUP_TAGS,
@@ -635,5 +704,7 @@ module.exports = {
     groupIsShared,
     isDeviceLocalGroup,
     isDeviceLocalName,
+    isForeignGroup,
+    isForeignTag,
     generateServerId
 };

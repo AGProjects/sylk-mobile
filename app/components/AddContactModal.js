@@ -1,14 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
 import ThemedModalSurface from './ThemedModalSurface';
 import {
-  Modal,
-  View,
-  TouchableWithoutFeedback,
-  Keyboard,
-  KeyboardAvoidingView,
-  ScrollView,
-  StyleSheet,
-  Platform,
+    Modal,
+    View,
+    Keyboard,
+    KeyboardAvoidingView,
+    ScrollView,
+    StyleSheet,
+    Platform,
+    Pressable,
 } from 'react-native';
 import { Text, Button, Surface, TextInput } from 'react-native-paper';
 import PropTypes from 'prop-types';
@@ -121,14 +121,13 @@ const AddContactModal = ({
     >
 
       {/* Dismiss modal when tapping outside */}
-      <TouchableWithoutFeedback onPress={close}>
-        <View style={containerStyles.overlay}>
+      <View style={containerStyles.overlay}>
+        {/* Backdrop behind the card instead of TouchableWithoutFeedback wrappers: those grab the responder at touch start and the ScrollView loses pans on Android (see PreferencesModal). */}
+        <Pressable style={StyleSheet.absoluteFillObject} onPress={close} accessibilityLabel="Close" />
           <KeyboardAvoidingView
             behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
             keyboardVerticalOffset={Platform.OS === 'ios' ? 60 : 20}
           >
-            {/* Prevent taps inside modal from dismissing */}
-            <TouchableWithoutFeedback onPress={() => {}}>
 
    		    <ThemedModalSurface style={containerStyles.modalSurface}>
             {/* Modal content start */}
@@ -188,10 +187,8 @@ const AddContactModal = ({
 
                {/* Modal content end */}
               </ThemedModalSurface>
-            </TouchableWithoutFeedback>
           </KeyboardAvoidingView>
-        </View>
-      </TouchableWithoutFeedback>
+      </View>
     </Modal>
   );
 };

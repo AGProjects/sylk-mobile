@@ -9,10 +9,10 @@ import classNames from 'classnames';
 import debug from 'react-native-debug';
 import superagent from 'superagent';
 import autoBind from 'auto-bind';
-import { RTCView } from 'react-native-webrtc';
+import { RTCView, mediaDevices } from 'react-native-webrtc';
 import { IconButton, Appbar, Modal, Surface, Paragraph, Text, Menu, Button } from 'react-native-paper';
 import getMenuTheme from '../menuTheme';
-import { View, Keyboard, TouchableWithoutFeedback, KeyboardAvoidingView, Animated, Easing} from 'react-native';
+import { View, Keyboard, TouchableWithoutFeedback, KeyboardAvoidingView, Animated, Easing, Image, Vibration} from 'react-native';
 import { GiftedChat, Bubble, MessageText, Send, MessageImage } from 'react-native-gifted-chat'
 import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
 import Icon from '@react-native-vector-icons/material-design-icons';
@@ -212,6 +212,11 @@ const DEGRADE_GRACE_MS = 30000;
 // fully opaque and stops the loop. native-driver opacity keeps the
 // animation off the JS thread so the rest of the conference UI
 // stays smooth.
+// Radio PTT (sylkserver docs/radio-ptt.md): the walkie-talkie picture, and
+// the same with a red glow for a radio that is on air.
+const _radioPttImage = require('../assets/images/radio_ptt.png');
+const _radioPttTxImage = require('../assets/images/radio_ptt_tx.png');
+
 class PulsingView extends Component {
     constructor(props) {
         super(props);
@@ -225,7 +230,7 @@ class PulsingView extends Component {
         if (this.props.active && !prevProps.active) {
             this._startLoop();
         } else if (!this.props.active && prevProps.active) {
-            this._stopLoop();
+            this._stopLoop(true);
         }
     }
     componentWillUnmount() {
@@ -249,12 +254,24 @@ class PulsingView extends Component {
         );
         this._loop.start();
     }
-    _stopLoop() {
+    _stopLoop(restore=false) {
         if (this._loop) {
             this._loop.stop();
             this._loop = null;
         }
-        this._opacity.setValue(1);
+        if (restore) {
+            // The loop runs on the native driver; a JS-side setValue(1)
+            // after stop() does not always reach the native view, leaving
+            // the icon frozen half-faded. Bring it back with a short
+            // native-driven timing instead.
+            Animated.timing(this._opacity, {
+                toValue: 1,
+                duration: 150,
+                useNativeDriver: true,
+            }).start();
+        } else {
+            this._opacity.setValue(1);
+        }
     }
     render() {
         return (
@@ -1163,6 +1180,8 @@ class ConferenceBox extends Component {
         // regardless of whether InCallManager.start() has run.
         try { InCallManager.setKeepScreenOn(true); } catch (e) { /* best effort */ }
 
+        this._maybePromptCameraOnStart();
+
         // Re-arm the 45s "no-update" timer for any persisted invited
         // entries that haven't seen a final status yet.
         try {
@@ -1238,6 +1257,7 @@ class ConferenceBox extends Component {
             ((this.props.call && this.props.call.participants) || []).forEach((p) => {
                 if (p && p.type === 'sip') {
                     p.on('muteChanged', this._onSipParticipantUpdated);
+                    p.on('radioPttChanged', this._onSipParticipantUpdated);
                 }
             });
         } catch (e) {}
@@ -1484,6 +1504,9 @@ class ConferenceBox extends Component {
                 // mute target and audio-level join both line up server-side.
                 endpoints: [{participant_id: p.publisherId, muted: p.muted}],
                 audioLevel: p.audioLevel || 0,
+                // Radio PTT state when this caller drives a radio (only
+                // relayed for a device that also has audio), else null.
+                radioPtt: p.radioPtt || null,
                 _participant: p,
             });
         }
@@ -1497,6 +1520,80 @@ class ConferenceBox extends Component {
     _onSipParticipantUpdated() {
         if (this.unmounted) return;
         this.forceUpdate();
+    }
+
+    /** Radio PTT (sylkserver docs/radio-ptt.md): the SIP participants that
+     *  drive a radio, as {pid, uri, state}. */
+    _radioPttParticipants() {
+        return this._sipParticipantList()
+            .filter((sp) => sp.radioPtt && sp._participant && sp._participant.publisherId)
+            .map((sp) => ({pid: sp._participant.publisherId, uri: sp.uri, state: sp.radioPtt.state}));
+    }
+
+    /** Push to Talk / Push to Stop. With no radio keyed, press every
+     *  participant's radio; while any radio is keying or on air, release
+     *  those. The state comes back from the room and re-renders. */
+    toggleRadioPtt() {
+        const call = this.props.call;
+        if (!call || typeof call.radioPtt !== 'function') {
+            console.log('[ConferenceBox] radio PTT not available on call');
+            return;
+        }
+        const radios = this._radioPttParticipants();
+        const active = radios.filter((r) => r.state === 'keying' || r.state === 'transmitting');
+        const action = active.length > 0 ? 'release' : 'press';
+        // Haptic tick: one for press, two for release. No haptics module
+        // is linked, so this is Vibration (iOS ignores the pattern
+        // timings and gives a single standard buzz).
+        try {
+            if (Platform.OS === 'android') {
+                Vibration.vibrate(action === 'press' ? 30 : [0, 25, 70, 25]);
+            } else {
+                Vibration.vibrate();
+            }
+        } catch (e) {}
+        (active.length > 0 ? active : radios).forEach((r) => {
+            console.log('[ConferenceBox] radio PTT ' + action + ' ' + r.uri + ' pid=' + r.pid);
+            call.radioPtt(r.pid, action);
+        });
+    }
+
+    /** The Push to Talk / Push to Stop button, or null when nobody in the
+     *  room drives a radio. The picture pulses with a red glow while a
+     *  radio is on air. */
+    _renderRadioPttButton(key, inline=false) {
+        const radios = this._radioPttParticipants();
+        if (radios.length === 0) {
+            return null;
+        }
+        const onAir = radios.some((r) => r.state === 'transmitting');
+        const active = radios.some((r) => r.state === 'keying' || r.state === 'transmitting');
+        const isDark = DarkModeManager.getTheme().isDark;
+        const label = active ? 'Push to Stop' : 'Push to Talk';
+        // Landscape navbar: the label left of the radio picture in one
+        // bordered pill (navbar is always dark). Portrait top bar: the
+        // picture alone, no border.
+        const fg = (inline || isDark) ? '#ffffff' : '#444444';
+        const size = inline ? 44 : 36;
+        return (
+            <TouchableOpacity key={key || 'radio-ptt'} onPress={this.toggleRadioPtt}
+                              accessibilityLabel={label}
+                              style={inline ? {flexDirection: 'row', alignItems: 'center', alignSelf: 'center',
+                                      borderWidth: 1.5, borderColor: onAir ? '#e53935' : fg,
+                                      borderRadius: 24, paddingLeft: 12, paddingRight: 6,
+                                      paddingVertical: 2, marginHorizontal: 6}
+                                    : {alignItems: 'center', justifyContent: 'center', alignSelf: 'center'}}>
+                {inline ? (
+                <Text style={{fontSize: 13, color: fg, marginRight: 6}} numberOfLines={1}>
+                    {label}
+                </Text>
+                ) : null}
+                <PulsingView active={onAir}>
+                    <Image source={onAir ? _radioPttTxImage : _radioPttImage}
+                           style={{width: size, height: size}} resizeMode="contain"/>
+                </PulsingView>
+            </TouchableOpacity>
+        );
     }
 
     /** When a new SIP/PSTN participant joins, schedule a 1s deferred
@@ -2044,6 +2141,7 @@ class ConferenceBox extends Component {
     }
 
     componentWillUnmount() {
+        this._unmounted = true;
         // Snapshot the user's current view selection ONTO the call
         // object so the next mount of ConferenceBox (back→return
         // round-trip via the pulsating navbar pill) reads it from
@@ -3735,6 +3833,7 @@ class ConferenceBox extends Component {
             this._maybeAutoUnmuteNewSipParticipant(_sipUri, p);
             // Surface mute changes on this surrogate immediately.
             try { p.on('muteChanged', this._onSipParticipantUpdated); } catch (e) {}
+            try { p.on('radioPttChanged', this._onSipParticipantUpdated); } catch (e) {}
             this.forceUpdate();
             return;
         }
@@ -4415,6 +4514,7 @@ class ConferenceBox extends Component {
         // remove from the matrix (it was never in state.participants).
         if (p && p.type === 'sip') {
             try { p.removeListener('muteChanged', this._onSipParticipantUpdated); } catch (e) {}
+            try { p.removeListener('radioPttChanged', this._onSipParticipantUpdated); } catch (e) {}
             const _sipUri = (p.identity && (p.identity._uri || p.identity.uri)) || '';
             const _leaveUri = _sipUri.replace(/^sip:/i, '');
             this.postChatSystemMessage(_leaveUri + ' left', true);
@@ -5515,6 +5615,7 @@ class ConferenceBox extends Component {
      *  this re-entry into toggleViewMode skips the prompt and
      *  proceeds straight to the audio→video transition. */
     onCameraStartPreviewAccept = () => {
+        this._cameraPromptFromStart = false;
         // Latch the auto-escalate flag — user has made an explicit
         // choice (Enable camera), so the auto-prompt shouldn't fire
         // again later in the same session for the same trigger
@@ -5531,8 +5632,238 @@ class ConferenceBox extends Component {
             if (this.state.viewMode === 'audio') {
                 this.toggleViewMode();
             }
+            this._reviveCameraAfterPreview();
         });
     };
+
+    /** Joined audio-only after accepting a VIDEO conference invite
+     *  (Conference passes promptCameraOnStart). Offer the same
+     *  "Enable your camera?" preview the auto-escalate path uses,
+     *  right at start. Enable → video view with camera on
+     *  (onCameraStartPreviewAccept). Cancel → stay in audio view; the
+     *  prompt latch is cleared so a later "Switch to video view" shows
+     *  the preview again (see onCameraStartPreviewCancel). */
+    _maybePromptCameraOnStart() {
+        const why = !this.props.promptCameraOnStart ? 'not requested'
+            : this.props.reconnectingCall ? 'reconnecting'
+            : this._cameraStartPromptShown ? 'already shown'
+            : this._autoEscalatedToVideo ? 'auto-escalate latched'
+            : this.state.viewMode !== 'audio' ? 'viewMode=' + this.state.viewMode
+            : this.state.cameraStartPreviewVisible ? 'already visible'
+            : null;
+        if (why) {
+            if (this.props.promptCameraOnStart) {
+                console.log('[conference] camera prompt on start skipped:', why);
+            }
+            return;
+        }
+
+        this._cameraStartPromptShown = true;
+        this._autoEscalatedToVideo = true;
+        this._cameraPromptFromStart = true;
+        if (this.props.call) {
+            this.props.call._cameraStartPromptShown = true;
+            this.props.call._autoEscalatedToVideo = true;
+        }
+        // Camera stays off on the wire until Enable — same as the
+        // auto-escalate path.
+        try {
+            const _ls = this.props.call && this.props.call.getLocalStreams && this.props.call.getLocalStreams()[0];
+            if (_ls && _ls.getVideoTracks().length > 0) {
+                const _t = _ls.getVideoTracks()[0];
+                if (_t.enabled !== false) _t.enabled = false;
+            }
+        } catch (e) { /* best effort */ }
+        utils.timestampedLog('[conference] prompting to start camera — on start (accepted video invite, joined audio)');
+        this.setState({cameraStartPreviewVisible: true, videoMuted: true});
+    }
+
+    /** Where the "Enable your camera?" panel's bottom edge goes so it
+     *  sits just above the audio-view action bar (styles.audioViewActionBar:
+     *  absolute bottom 50, or 10 on iOS / folded; 48 dp buttons). The
+     *  panel renders in a Portal measured from the screen bottom, so on
+     *  Android add the nav-bar inset the app root reserves. undefined →
+     *  the bar isn't shown (video view, landscape, chat) → centred. */
+    _cameraPromptBottomOffset() {
+        const barVisible = this.state.viewMode === 'audio'
+            && !this.state.isLandscape && !this.state.audioChatView;
+        if (!barVisible) return undefined;
+        const barBottom = this.props.isFolded ? 10 : (Platform.OS === 'ios' ? 10 : 50);
+        const inset = Platform.OS === 'android'
+            ? ((this.state.insets && this.state.insets.bottom) || 0) : 0;
+        return inset + barBottom + 48 + 12;
+    }
+
+    /** Outbound video framesSent on our publisher PC, or null. */
+    async _readOutboundVideoFramesSent() {
+        const pc = this.props.call && this.props.call._pc;
+        if (!pc || typeof pc.getStats !== 'function') return null;
+        try {
+            const stats = await pc.getStats();
+            let frames = null;
+            stats.forEach((r) => {
+                if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')
+                        && typeof r.framesSent === 'number') {
+                    frames = (frames || 0) + r.framesSent;
+                }
+            });
+            return frames;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    /** Open the camera afresh and splice the new track into the call:
+     *  replaceTrack on the publisher's video sender (remote sees us)
+     *  and swap it inside the existing local stream object (app.js
+     *  state.localMedia / call.getLocalStreams()[0] keep their
+     *  identity, so closeLocalMedia() at hangup still stops and
+     *  releases it). Android's WebRTCView binds the track when
+     *  streamURL is set and never re-resolves it for the same URL, so
+     *  localViewEpoch is bumped to remount the self views. */
+    async _reacquireCamera() {
+        const call = this.props.call;
+        const pc = call && call._pc;
+        if (!pc) return false;
+        const stream = call.getLocalStreams && call.getLocalStreams()[0];
+        const oldTrack = stream && stream.getVideoTracks().length > 0 ? stream.getVideoTracks()[0] : null;
+        const facingMode = this.state.cameraFacing === 'back' ? 'environment' : 'user';
+
+        let fresh = null;
+        try {
+            fresh = await mediaDevices.getUserMedia({
+                audio: false,
+                video: {
+                    facingMode: facingMode,
+                    width: {ideal: 640, max: 640},
+                    height: {ideal: 480, max: 480},
+                    frameRate: {ideal: 24, max: 24},
+                },
+            });
+        } catch (e) {
+            utils.timestampedLog('[conference] [camera] re-acquire getUserMedia failed:', (e && e.message) || String(e));
+            return false;
+        }
+        const newTrack = fresh && fresh.getVideoTracks && fresh.getVideoTracks()[0];
+        if (!newTrack) {
+            utils.timestampedLog('[conference] [camera] re-acquire returned no video track');
+            try { fresh.getTracks().forEach(t => { t.stop(); if (t.release) t.release(); }); } catch (e) { /* noop */ }
+            return false;
+        }
+
+        let sender = null;
+        try {
+            const trs = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+            const tr = trs.find(t => t && t.sender && (
+                (t.sender.track && t.sender.track.kind === 'video')
+                || (t.receiver && t.receiver.track && t.receiver.track.kind === 'video')));
+            sender = tr ? tr.sender : null;
+        } catch (e) { /* noop */ }
+        if (!sender) {
+            try {
+                sender = pc.getSenders().find(sd => sd.track && sd.track.kind === 'video') || null;
+            } catch (e) { /* noop */ }
+        }
+        if (!sender || typeof sender.replaceTrack !== 'function') {
+            utils.timestampedLog('[conference] [camera] re-acquire: no video sender on publisher PC');
+            try { newTrack.stop(); if (newTrack.release) newTrack.release(); } catch (e) { /* noop */ }
+            return false;
+        }
+
+        try {
+            newTrack.enabled = true;
+            await sender.replaceTrack(newTrack);
+        } catch (e) {
+            utils.timestampedLog('[conference] [camera] re-acquire replaceTrack failed:', (e && e.message) || String(e));
+            try { newTrack.stop(); if (newTrack.release) newTrack.release(); } catch (e2) { /* noop */ }
+            return false;
+        }
+
+        if (stream) {
+            if (oldTrack) {
+                // stop() only; the old track is app.js state.localMedia's
+                // and closeLocalMedia() releases it (deferred) at hangup.
+                try { stream.removeTrack(oldTrack); } catch (e) { /* noop */ }
+                try { oldTrack.stop(); } catch (e) { /* noop */ }
+            }
+            try { stream.addTrack(newTrack); } catch (e) { /* noop */ }
+        }
+
+        // The new track is NOT in app.js state.localMedia, so
+        // closeLocalMedia() never sees it, and sylkrtc's _close() only
+        // stop()s sender tracks — in react-native-webrtc only release()
+        // disposes the native capturer. Release it ourselves when the
+        // call ends (deferred so peerConnectionClose is queued first,
+        // same reasoning as closeLocalMedia), or the camera stays open
+        // and the next call gets no video.
+        call._sylkReacquiredTracks = (call._sylkReacquiredTracks || []).concat([newTrack]);
+        if (typeof call.on === 'function' && !call._sylkReacquiredHandler) {
+            const onEnd = (oldState, newState) => {
+                if (newState !== 'terminated' && newState !== 'closed' && newState !== 'failed') return;
+                try { call.removeListener && call.removeListener('stateChanged', onEnd); } catch (e) { /* noop */ }
+                call._sylkReacquiredHandler = null;
+                const tracks = call._sylkReacquiredTracks || [];
+                call._sylkReacquiredTracks = [];
+                setTimeout(() => {
+                    tracks.forEach(t => {
+                        try { t.stop(); } catch (e) { /* noop */ }
+                        try { if (typeof t.release === 'function') t.release(); } catch (e) { /* noop */ }
+                    });
+                    console.log('[conference] [camera] released', tracks.length, 're-acquired camera track(s) on call end');
+                }, 1500);
+            };
+            call._sylkReacquiredHandler = onEnd;
+            try { call.on('stateChanged', onEnd); } catch (e) { /* noop */ }
+        }
+
+        utils.timestampedLog('[conference] [camera] re-acquired camera (' + facingMode + ') and replaced sender track');
+        if (!this._unmounted) {
+            this.setState(st => ({
+                localViewEpoch: (st.localViewEpoch || 0) + 1,
+                videoMuted: false,
+            }));
+        }
+        return true;
+    }
+
+    /** Safety net after "Enable camera": verify the publisher is
+     *  actually sending video frames and, if not, re-acquire the camera
+     *  (_reacquireCamera). The prompt used to preview through a second
+     *  camera client (RNCamera) that killed the webrtc capturer on
+     *  Android; it has no preview now, so this should normally just
+     *  log "frames flowing". */
+    async _reviveCameraAfterPreview() {
+        if (Platform.OS !== 'android') return;
+        if (this._cameraReviveInFlight) return;
+        this._cameraReviveInFlight = true;
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        try {
+            // Let the modal unmount and RNCamera release the device.
+            await sleep(700);
+            if (this._unmounted || this.state.videoMuted) return;
+
+            const a = await this._readOutboundVideoFramesSent();
+            await sleep(1000);
+            const b = await this._readOutboundVideoFramesSent();
+            if (a != null && b != null && b > a) {
+                console.log('[conference] [camera] frames flowing after preview (framesSent', a, '->', b, ')');
+                return;
+            }
+            if (this._unmounted || this.state.videoMuted) return;
+
+            utils.timestampedLog('[conference] [camera] capture stalled after preview (framesSent', a, '->', b, ') — re-acquiring camera');
+            const ok = await this._reacquireCamera();
+            if (!ok || this._unmounted) return;
+            await sleep(900);
+            const c = await this._readOutboundVideoFramesSent();
+            await sleep(900);
+            const d = await this._readOutboundVideoFramesSent();
+            utils.timestampedLog('[conference] [camera] after re-acquire framesSent', c, '->', d,
+                (c != null && d != null && d > c) ? '— recovered' : '— STILL stalled');
+        } finally {
+            this._cameraReviveInFlight = false;
+        }
+    }
 
     /** Cancel handler for the camera-start preview.
      *  User said "I don't want to enable my camera right now" — but
@@ -5549,6 +5880,26 @@ class ConferenceBox extends Component {
      *  modal unmounts on cameraStartPreviewVisible=false.
      */
     onCameraStartPreviewCancel = () => {
+        if (this._cameraPromptFromStart) {
+            // Declined at start: stay in audio view, camera off. Re-arm
+            // the preview for a later explicit "Switch to video view"
+            // (the auto-escalate latch stays set — no nagging when a
+            // remote starts video).
+            this._cameraPromptFromStart = false;
+            this._cameraStartPromptShown = false;
+            if (this.props.call) {
+                this.props.call._cameraStartPromptShown = false;
+            }
+            try {
+                const _ls = this.props.call && this.props.call.getLocalStreams && this.props.call.getLocalStreams()[0];
+                if (_ls && _ls.getVideoTracks().length > 0) {
+                    const _t = _ls.getVideoTracks()[0];
+                    if (_t.enabled !== false) _t.enabled = false;
+                }
+            } catch (e) { /* best effort */ }
+            this.setState({cameraStartPreviewVisible: false, videoMuted: true});
+            return;
+        }
         // Latch the auto-escalate flag too. Without this, a future
         // video→audio→video round trip would re-trigger the same
         // modal via the getConnectionStats "remote sending video"
@@ -6618,9 +6969,17 @@ class ConferenceBox extends Component {
         }
 
 		clearTimeout(this.overlayTimer);
+		this.overlayTimer = null;
+        // participantJoined / attach paths call us from sylkrtc events
+        // that can still arrive during teardown; a timer armed after
+        // componentWillUnmount's clearTimeout would fire Immersive.on()
+        // 15s after the conference ended.
+        if (this.unmounted) return;
 
         if (this.state.participants.length > 0 && !this.state.chatView) {
             this.overlayTimer = setTimeout(() => {
+                this.overlayTimer = null;
+                if (this.unmounted) return;
                 // Re-check the live-call gate AT FIRE TIME (not just
                 // when the timer was set up). The user reported Android
                 // entering Immersive while still contacting the
@@ -6645,7 +7004,7 @@ class ConferenceBox extends Component {
 
     toggleFullScreen() {
 		//console.log(' --toggleFullScreen');
-		if (this.state.callOverlayVisible && !this.state.chatView && !this.audioOnlyView && this.conferenceStarted) {
+		if (!this.unmounted && this.state.callOverlayVisible && !this.state.chatView && !this.audioOnlyView && this.conferenceStarted) {
 			this.setState({callOverlayVisible: !this.state.callOverlayVisible});
 			StatusBar.setHidden(true, 'fade');   // hide
 			if (Platform.OS === 'android') {
@@ -8369,6 +8728,7 @@ class ConferenceBox extends Component {
             // the whole bar also gives a clean "navbar → first
             // participant" geometry so the 10 px gap requested by
             // the user lands predictably.
+            const radioPttButton = this._renderRadioPttButton('top-radio-ptt');
             var audioListTopActionBar = (this.state.audioChatView || this.state.isLandscape || this.props.isFolded) ? null : (
                 // DEBUG border: lime = audioListTopActionBar
                 // (the top operator row: Raise hand / Mute all / Add).
@@ -8456,6 +8816,12 @@ class ConferenceBox extends Component {
                         </TouchableHighlight>
                     </View>
                     ) : null}
+                    {/* Radio PTT: only when a participant drives a radio */}
+                    {radioPttButton ? (
+                    <View style={styles.audioListTopActionBarButton}>
+                        {radioPttButton}
+                    </View>
+                    ) : null}
                 </View>
             );
 
@@ -8476,6 +8842,9 @@ class ConferenceBox extends Component {
                 // without the native conference-mix path linked in);
                 // .filter(Boolean) drops it cleanly in that case.
                 buttons.bottom = [
+                    // Radio PTT, only when a participant drives a radio:
+                    // the navbar variant, label left of the picture in a pill
+                    this._renderRadioPttButton('bar-radio-ptt', true),
                     audioDevicePickerButton,
                     audioMuteButton,
                     audioRecordButton,
@@ -8526,6 +8895,16 @@ class ConferenceBox extends Component {
                 else if (s.indexOf('sips:') === 0) s = s.slice(5);
                 return s.split(';')[0];
             };
+            // Radio PTT state per AoR: the same caller can be in the room
+            // from a radio and a phone; the AoR's single tile shows the radio.
+            const _radioByAor = new Map();
+            this._sipParticipantList().forEach((sp) => {
+                if (!sp || !sp.radioPtt) return;
+                const _a = _sipAorPre(sp.uri || '');
+                if (!_a) return;
+                const _prev = _radioByAor.get(_a);
+                if (!_prev || sp.radioPtt.state === 'transmitting') _radioByAor.set(_a, sp.radioPtt);
+            });
             // The audio bridge is a real WebRTC publisher (it carries the
             // mixed PSTN audio) that the server now tags type==='bridge'.
             // It therefore lives in state.participants; collect it into
@@ -8636,6 +9015,16 @@ class ConferenceBox extends Component {
                 // backplate. Night mode keeps the original salmon.
                 const _isDarkMicTheme = DarkModeManager.getTheme().isDark;
                 const _mutedMicColor = _isDarkMicTheme ? '#e57373' : '#444444';
+                // Radio PTT: the same AoR also drives a radio via SIP; that
+                // SIP device has no tile of its own, so badge this one.
+                const _webrtcRadio = _pUri ? (_radioByAor.get(_sipAorPre(_pUri)) || null) : null;
+                const _webrtcRadioOnAir = !!_webrtcRadio && _webrtcRadio.state === 'transmitting';
+                const _webrtcRadioBadge = _webrtcRadio ? (
+                    <PulsingView key={`webrtc-radio-${_pUri}`} active={_webrtcRadioOnAir}>
+                        <Image source={_webrtcRadioOnAir ? _radioPttTxImage : _radioPttImage}
+                               style={{width: 22, height: 22}} resizeMode="contain"/>
+                    </PulsingView>
+                ) : null;
                 const _webrtcMuteIndicator = (_isPMuted && _pUri && _pUri !== (this.props.call && this.props.call.localIdentity._uri)) ? (
                     <PulsingView key={`webrtc-mute-${_pUri}`} active={true}>
                         <IconButton
@@ -8734,6 +9123,7 @@ class ConferenceBox extends Component {
                         raisedHand={this.state.raisedHandsByPid.has(p.id)}
                         status={status}
                         inlineMuteButton={_webrtcMuteIndicator}
+                        avatarBadge={_webrtcRadioBadge}
                         kickButton={_webrtcKickButton}
                     />
                 );
@@ -8790,6 +9180,9 @@ class ConferenceBox extends Component {
                 const _aor = _sipAor(_sipUri);
                 if (!_aor) return;
                 const isBridge = sp.type === 'bridge';
+                // One tile per AoR. A radio device of an AoR already shown
+                // does not get its own tile; its radio state is folded into
+                // that tile through _radioByAor below.
                 if (!isBridge && (participants_uris.indexOf(_aor) > -1 || participants_uris.indexOf(_sipUri) > -1)) {
                     return;
                 }
@@ -8948,6 +9341,17 @@ class ConferenceBox extends Component {
                     const _isDarkSipMicTheme = DarkModeManager.getTheme().isDark;
                     const _sipMutedColor   = _isDarkSipMicTheme ? '#e57373' : '#444444';
                     const _sipUnmutedColor = _isDarkSipMicTheme ? '#ffffff' : '#444444';
+                    // Radio PTT: this caller drives a radio. The radio
+                    // picture sits on the avatar corner and pulses with a red
+                    // glow while the radio is on air.
+                    const _sipRadio = sp.radioPtt || _radioByAor.get(_aor) || null;
+                    const _sipRadioOnAir = !!_sipRadio && _sipRadio.state === 'transmitting';
+                    const _sipRadioBadge = _sipRadio ? (
+                        <PulsingView key={`sip-radio-${_sipKickUri}`} active={_sipRadioOnAir}>
+                            <Image source={_sipRadioOnAir ? _radioPttTxImage : _radioPttImage}
+                                   style={{width: 22, height: 22}} resizeMode="contain"/>
+                        </PulsingView>
+                    ) : null;
                     const _sipMuteIndicator = _sipMutePid ? (
                         <PulsingView key={`sip-mute-${_sipKickUri}`} active={_isSipMuted}>
                             <IconButton
@@ -9004,7 +9408,11 @@ class ConferenceBox extends Component {
 
                     tile = (
                         <ConferenceAudioParticipant
-                            key={'sip:' + _sipUri}
+                            // One tile per DEVICE: the same AoR can be in
+                            // the room from several devices (e.g. a radio
+                            // endpoint and a phone), and a key shared by
+                            // two tiles makes React render only one of them.
+                            key={'sip:' + ((sp._participant && sp._participant.publisherId) || _sipUri)}
                             identity={_sipIdentity}
                             isLocal={false}
                             status={_sipDurationStr}
@@ -9031,6 +9439,7 @@ class ConferenceBox extends Component {
                             muted={_isSipMuted}
                             raisedHand={_spEndpoints.some((_ep) => _ep && _truthyMuted(_ep.raisedHand))}
                             inlineMuteButton={_sipMuteIndicator}
+                            avatarBadge={_sipRadioBadge}
                             kickButton={_sipKickButton}
                         />
                     );
@@ -10460,6 +10869,7 @@ class ConferenceBox extends Component {
 				    <View style={{flex: 1}}>
 				    {!this.state.videoMuted && this.props.call ? (
 				        <RTCView
+				            key={'audio-pip-self-' + (this.state.localViewEpoch || 0)}
 				            streamURL={this.props.call.getLocalStreams()[0] ? this.props.call.getLocalStreams()[0].toURL() : null}
 				            style={{flex: 1}}
 				            mirror={this.state.cameraFacing === 'front'}
@@ -10564,6 +10974,8 @@ class ConferenceBox extends Component {
 				    audio→video confirmation flow. */}
 				<StartCameraPreviewModal
 					visible={this.state.cameraStartPreviewVisible}
+					bottomOffset={this._cameraPromptBottomOffset()}
+					fromStart={!!this._cameraPromptFromStart}
 					localStream={this.props.call && this.props.call.getLocalStreams ? this.props.call.getLocalStreams()[0] : null}
 					insets={this.state.insets}
 					onStart={this.onCameraStartPreviewAccept}
@@ -10791,7 +11203,7 @@ class ConferenceBox extends Component {
 						  // toggle — without that, contain mode loses
 						  // camAR on first render and silently falls
 						  // through to cover.
-						  key={'myself2-matrix'}
+						  key={'myself2-matrix-' + (this.state.localViewEpoch || 0)}
 						  visible={true}
 						  stream={this.props.call.getLocalStreams()[0]}
 						  identity={this.props.call.localIdentity}
@@ -11864,7 +12276,8 @@ class ConferenceBox extends Component {
 					  // toggle and contain mode can compute camAR
 					  // immediately.
 					  key={'myself2-' + this.state.viewMode
-					      + '-' + (this.state.enableMyVideo ? '1' : '0')}
+					      + '-' + (this.state.enableMyVideo ? '1' : '0')
+					      + '-' + (this.state.localViewEpoch || 0)}
 					  visible={this.showMyself}
 					  stream={this.props.call.getLocalStreams()[0]}
 					  identity={this.props.call.localIdentity}
@@ -11965,6 +12378,8 @@ class ConferenceBox extends Component {
 			    conference session. */}
 			<StartCameraPreviewModal
 				visible={this.state.cameraStartPreviewVisible}
+				bottomOffset={this._cameraPromptBottomOffset()}
+				fromStart={!!this._cameraPromptFromStart}
 				localStream={this.props.call && this.props.call.getLocalStreams ? this.props.call.getLocalStreams()[0] : null}
 				onStart={this.onCameraStartPreviewAccept}
 				onCancel={this.onCameraStartPreviewCancel}
@@ -12009,6 +12424,7 @@ class ConferenceBox extends Component {
 }
 
 ConferenceBox.propTypes = {
+    promptCameraOnStart: PropTypes.bool,
     notificationCenter  : PropTypes.func.isRequired,
     call                : PropTypes.object,
     connection          : PropTypes.object,

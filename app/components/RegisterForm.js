@@ -7,10 +7,10 @@ import {
     ScrollView,
     FlatList,
     TouchableOpacity,
-    TouchableWithoutFeedback,
     KeyboardAvoidingView,
     Modal,
     Platform,
+    Pressable,
 } from 'react-native';
 import PropTypes from 'prop-types';
 import ipaddr from 'ipaddr.js';
@@ -1035,13 +1035,13 @@ class RegisterForm extends Component {
                        whichever orientation the user is in. */
                     supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
                 >
-                    <TouchableWithoutFeedback onPress={this.closeServerListModal}>
-                        <View style={containerStyles.overlay}>
+                    <View style={containerStyles.overlay}>
+                        {/* Backdrop behind the card instead of TouchableWithoutFeedback wrappers: those grab the responder at touch start and the ScrollView loses pans on Android (see PreferencesModal). */}
+                        <Pressable style={StyleSheet.absoluteFillObject} onPress={this.closeServerListModal} accessibilityLabel="Close" />
                             <KeyboardAvoidingView
                                 behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
                                 keyboardVerticalOffset={Platform.OS === 'ios' ? 60 : 20}
                             >
-                                <TouchableWithoutFeedback onPress={() => {}}>
                                     <Surface style={containerStyles.modalSurface}>
                                         <Text style={styles.pickerTitle}>
                                             Choose a Sylk server
@@ -1098,10 +1098,8 @@ class RegisterForm extends Component {
                                             </Button>
                                         </View>
                                     </Surface>
-                                </TouchableWithoutFeedback>
                             </KeyboardAvoidingView>
-                        </View>
-                    </TouchableWithoutFeedback>
+                    </View>
                 </Modal>
 
                 <EnrollmentModal

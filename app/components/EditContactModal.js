@@ -2149,7 +2149,9 @@ const getTotalPrettyStorage = (entity) => {
 						      localProperties.autoanswer and saveContactByUser
 						      announces an off->on flip to the other devices so
 						      only one of them answers. */}
-						  {tags.includes('favorite') && (
+						  {/* not for a conference room: nothing there to auto answer */}
+						  {tags.includes('favorite') && !tags.includes('conference')
+						    && !/@(video)?conference\./i.test(propUri || '') && (
 						    <PlatformToggle
 						      key="autoanswer"
 						      value={tags.includes('autoanswer')}
@@ -2177,7 +2179,10 @@ const getTotalPrettyStorage = (entity) => {
                           • always visible when the keyboard isn't
                             up (idle / read-only mode).
                         Equivalent to: !keyboardVisible || editingTags. */}
-                    {!myself && (!keyboardVisible || editingTags) && (
+                    {/* Groups are locked while the contact is in the Deleted
+                        folder: a deleted contact is in Deleted only; Restore
+                        files it back into the groups of its tags. */}
+                    {!myself && !(selectedContact && selectedContact.deletedTimestamp) && (!keyboardVisible || editingTags) && (
                       <View style={{ marginTop: 8 }}>
                         {/* Single wrap row: "Tags:" label, chip pills,
                             then the pencil/check toggle at the very

@@ -397,6 +397,12 @@ const styles = StyleSheet.create({
   // overlapping it. Dark backplate gives the yellow hand contrast
   // against any user-photo background; the small border completes
   // the chip look. 18x18 outer hugs the 14px icon with a 2px ring.
+  avatarRadioBadge: {
+    position: 'absolute',
+    bottom: -6,
+    right: -8,
+  },
+
   avatarHandBadge: {
     position: 'absolute',
     top: -4,
@@ -751,6 +757,15 @@ class ConferenceAudioParticipant extends Component {
                                       ? <Avatar.Icon size={40} icon="bridge" />
                                       : <UserIcon size={40} identity={identity}/>}
                                     {avatarHandBadge}
+                                    {/* Radio PTT badge on the avatar's
+                                        BOTTOM-RIGHT corner (hand is top-
+                                        right, SIP pill bottom-left), so it
+                                        costs no width in the right slot. */}
+                                    {this.props.avatarBadge ? (
+                                        <View style={styles.avatarRadioBadge} pointerEvents="none">
+                                            {this.props.avatarBadge}
+                                        </View>
+                                    ) : null}
                                     {/* SIP / BRIDGE pill — small
                                         label overlaid on the avatar's
                                         BOTTOM-LEFT corner, mirroring
@@ -923,6 +938,9 @@ ConferenceAudioParticipant.propTypes = {
     // affordance lives next to the audio level it qualifies, instead
     // of mixed in with the kick button in the right slot.
     inlineMuteButton: PropTypes.node,
+    // Optional small badge on the avatar's bottom-right corner (the
+    // radio PTT picture for a caller that drives a radio).
+    avatarBadge: PropTypes.node,
     // Optional floating kick / close-X button anchored to the tile's
     // top-right corner. Passed in by ConferenceBox for kickable
     // remote participants; rendered as an absolutely-positioned

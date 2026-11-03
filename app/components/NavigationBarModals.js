@@ -20,6 +20,7 @@ import PaymentInfoModal from './PaymentInfoModal';
 import CallMeMaybeModal from './CallMeMaybeModal';
 import DeleteHistoryModal from './DeleteHistoryModal';
 import RefetchMessagesModal from './RefetchMessagesModal';
+import FreeUpSpaceModal from './FreeUpSpaceModal';
 import DeleteFileTransfers from './DeleteFileTransfers';
 import AddContactModal from './AddContactModal';
 import EditContactModal from './EditContactModal';
@@ -38,6 +39,15 @@ import AutoDialerModal from './AutoDialerModal';
 import ConfirmActionModal from './ConfirmActionModal';
 
 export default function NavigationBarModals({ nav, callUrl, showEditModal, conferenceUrl, conferenceRoom }) {
+    // Opt out of React Compiler: everything here reads nav.state / nav.props
+    // through `nav`, the NavigationBar instance, whose identity never changes.
+    // The compiler treats it as an immutable prop and caches the JSX keyed on
+    // it, so a modal whose block depends on nothing else (FreeUpSpaceModal)
+    // never saw show flip until some unrelated dependency changed.
+    'use no memo';
+    // The contact the editor is for: one edited from the Deleted folder
+    // (editTarget, not the open contact), else the open contact.
+    const editContact = nav.state.editTarget || nav.props.selectedContact;
     return (
         <Fragment>
                 <AboutModal
@@ -80,6 +90,10 @@ export default function NavigationBarModals({ nav, callUrl, showEditModal, confe
                     close={nav.props.toggleCallMeMaybeModal}
                     callUrl={callUrl}
                     notificationCenter={nav.props.notificationCenter}
+                    temporaryCallLinks={nav.props.temporaryCallLinks}
+                    callLinks={nav.props.callLinks}
+                    publicUrl={nav.props.publicUrl}
+                    accountId={nav.props.accountId}
                 />
 
                 <DeleteHistoryModal
@@ -94,6 +108,15 @@ export default function NavigationBarModals({ nav, callUrl, showEditModal, confe
                     deleteContact={nav.state.deleteContact}
                     myself={!nav.props.selectedContact || (nav.props.selectedContact && String(nav.props.selectedContact.uri || '').trim().toLowerCase() === String(nav.props.accountId || '').trim().toLowerCase()) ? true : false}
                 />
+
+                {nav.props.freeUpSpace ? (
+                    <FreeUpSpaceModal
+                        show={nav.state.showFreeUpSpaceModal}
+                        close={() => nav.setState({ showFreeUpSpaceModal: false })}
+                        loadInventory={nav.props.loadFreeSpaceInventory}
+                        freeUpSpace={nav.props.freeUpSpace}
+                    />
+                ) : null}
 
                 <RefetchMessagesModal
                     show={nav.state.showRefetchMessagesModal}
@@ -135,13 +158,13 @@ export default function NavigationBarModals({ nav, callUrl, showEditModal, confe
                     show={showEditModal}
                     close={nav.hideEditContactModal}
                     accountId={nav.props.accountId}
-                    uri={nav.props.selectedContact ? nav.props.selectedContact.uri : nav.props.accountId}
+                    uri={editContact ? editContact.uri : nav.props.accountId}
                     defaultDomain={nav.props.defaultDomain}
-                    displayName={nav.props.selectedContact ? nav.props.selectedContact.name : nav.props.displayName}
-                    selectedContact={nav.props.selectedContact}
-                    organization={nav.props.selectedContact ? nav.props.selectedContact.organization : nav.props.organization}
-                    email={nav.props.selectedContact ? nav.props.selectedContact.email : nav.props.email}
-                    myself={!nav.props.selectedContact || (nav.props.selectedContact && String(nav.props.selectedContact.uri || '').trim().toLowerCase() === String(nav.props.accountId || '').trim().toLowerCase()) ? true : false}
+                    displayName={editContact ? editContact.name : nav.props.displayName}
+                    selectedContact={editContact}
+                    organization={editContact ? editContact.organization : nav.props.organization}
+                    email={editContact ? editContact.email : nav.props.email}
+                    myself={!editContact || (editContact && String(editContact.uri || '').trim().toLowerCase() === String(nav.props.accountId || '').trim().toLowerCase()) ? true : false}
                     saveContactByUser={nav.props.saveContactByUser}
                     refreshAddressBook={nav.props.refreshAddressBook}
                     contactHasStoredMessages={nav.props.contactHasStoredMessages}
